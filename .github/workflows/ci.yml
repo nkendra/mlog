@@ -8,10 +8,12 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# macOS is the only target for now (docs/architecture.md, section 11). To add Linux or Windows
+# later, add a job for it here; Linux also needs eframe's GUI build dependencies installed.
 jobs:
   fmt:
     name: Format
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -19,28 +21,14 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
-  clippy:
-    name: Clippy
-    runs-on: ubuntu-latest
+  check:
+    name: Clippy and test
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      # When eframe is added, install the Linux GUI build dependencies here
-      # (see eframe's documentation for the current package list).
       - run: cargo clippy --workspace --all-targets -- -D warnings
-
-  test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace

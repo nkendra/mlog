@@ -9,3 +9,11 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+criterion = "0.8.2"
+memchr = "2.8.4"
+
+[[bench]]
+name = "newlines"
+harness = false

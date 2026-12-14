@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/mlog-core", "crates/mlog"]
+members = ["crates/mlog-core", "crates/mlog", "crates/mlog-gen"]
 resolver = "3"
 
 [workspace.package]

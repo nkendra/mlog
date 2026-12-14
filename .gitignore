@@ -5,6 +5,9 @@
 # Large generated log fixtures (see docs/architecture.md, "Testing")
 /testdata/generated/
 
+# Real or proprietary files for local testing only. Never commit these (see CLAUDE.md).
+/testdata/private/
+
 # OS
 .DS_Store
 Thumbs.db

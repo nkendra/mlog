@@ -4,8 +4,9 @@
 
 mlog is a Rust/egui reimplementation of [glogg](https://github.com/nickbnf/glogg), a GUI log
 file explorer (grep + less) for very large files. The goal is glogg's workflow and feature set,
-plus fixes for its known gaps. Read `docs/features.md` for the spec and priorities, and
-`docs/architecture.md` for the design.
+plus fixes for its known gaps, and extends it to CSV/TSV tables, nested XML objects, packs and
+plugins, and optional Claude integration. Read `docs/features.md` for the spec and priorities,
+`docs/architecture.md` for the design, and `docs/plan.md` for milestones and their status.
 
 ## Clean-room rule (important)
 
@@ -13,12 +14,32 @@ glogg is GPL-3.0. This repo is MIT. Never copy, translate or closely paraphrase 
 code, and never paste it into the repo. Use glogg's documented behaviour and its observable UI as
 the spec.
 
+## Proprietary content rule (important)
+
+This repo holds only generic code and fictional examples. Never add vendor names, vendor
+documentation, real sample files, or proprietary tools, scripts or knowledge, including in tests,
+docs, commit messages and issue text. Those belong in the user's internal packs repo; see
+`docs/architecture.md` section 8. Real files for local testing go in `testdata/private/`, which
+is git-ignored. Test data comes from `mlog-gen`, which invents everything it writes.
+
+## Keep mlog generic
+
+Support for particular domains or standards, such as 3GPP bulk CM, goes in separate pack repos
+like `nkendra/mlog-3gpp`. Those repos use mlog's generic engines and pack rules. Put a feature in
+mlog only if most users would want it. Performance-critical engines stay in Rust inside mlog,
+and other repos supply only rules and plugins.
+
 ## Layout
 
-- `crates/mlog-core/`: GUI-free engine. Must never depend on a GUI crate.
-- `crates/mlog/`: the egui/eframe application. It depends on `mlog-core`, never the reverse.
-- `docs/`: feature spec and architecture notes. Update them when decisions change.
-- `testdata/`: small fixtures. Big generated fixtures go in `testdata/generated/` (git-ignored).
+- `crates/mlog-core/`: the engine. Synchronous; never depends on GUI, async or network crates.
+- `crates/mlog/`: the egui/eframe application (and later CLI subcommands such as `mlog mcp`).
+- `crates/mlog-gen/`: fictional test-data generator (logs, CSV/TSV, JSON Lines, nested XML).
+- `crates/mlog-ai/` (from M7): MCP server and Claude client. The only crate that uses tokio.
+- Dependencies point one way: `mlog` → `mlog-ai` → `mlog-core`. Nothing depends on `mlog`.
+- `docs/`: spec, design, plan, benchmark results. Update them when decisions change, and keep the
+  milestone status in `docs/plan.md` current.
+- `testdata/`: small fixtures. `testdata/generated/` (big generated files) and
+  `testdata/private/` (real files) are git-ignored.
 
 ## Commands
 
@@ -28,10 +49,16 @@ cargo run -p mlog
 cargo test --workspace
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
+cargo bench -p mlog-core                       # criterion benchmarks
+cargo run --release -p mlog-gen -- log --size 1G --out testdata/generated/app-1g.log
+cargo run --release -p mlog-gen -- --help      # formats: log, csv, jsonl, xml (all take --gzip)
 ```
 
 CI (`.github/workflows/ci.yml`) runs `fmt --check`, clippy with `-D warnings`, and tests on
-Linux, macOS and Windows. Run fmt, clippy and tests before committing.
+macOS only. Run fmt, clippy and tests before committing.
+
+Shells may alias `grep` to another tool such as ugrep. Use `/usr/bin/grep` when the exact tool
+matters, as in benchmarks.
 
 ## Conventions
 
@@ -42,3 +69,6 @@ Linux, macOS and Windows. Run fmt, clippy and tests before committing.
 - eframe/egui change their API often between releases. Check the version in `Cargo.lock` and its
   docs, and let the compiler confirm, rather than relying on memory of older versions.
 - Keep the GUI layer thin; put logic in `mlog-core` where it can be unit-tested.
+- macOS first, but keep Linux and Windows possible: follow the portability rules in
+  `docs/architecture.md` section 11 (OS-specific code behind `cfg` in small `platform` modules,
+  `Path` rather than strings, no `sh -c`, no hard-coded config paths).

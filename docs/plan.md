@@ -1,0 +1,76 @@
+# mlog plan
+
+**Approved 2026-12-14.** The design is in `architecture.md` and the feature spec in
+`features.md`. This file tracks milestones, risks and decisions.
+
+## Milestones
+
+Sizes are relative: S, M, L. ★ marks a review checkpoint with the user. Milestones run in order,
+except that M5 continues alongside later ones as feedback arrives. Work in `nkendra/mlog-3gpp`
+and the internal packs repo happens alongside the milestone that needs it.
+
+| Milestone | Status | Size | Scope | Exit criteria |
+|---|---|---|---|---|
+| **M0 Foundations** | Done | S | Install Rust. Add eframe and egui; a window opens. CI on macOS. `mlog-gen` (logs, CSV, JSONL, nested XML; fictional; optional gzip). Criterion bench harness. `rg`, `grep` and `wc` baselines. | An empty window runs. `mlog-gen` produces a 5 GB log. Baselines are recorded in `benchmarks.md`. |
+| **M1 Big-file engine** | | M | Source: positional reads, block cache, change polling. Sparse `RecordIndex` with the newline scanner, incremental growth, truncation and rotation detection. UTF-8 and Latin-1. gzip v1. CLI `mlog index` and `mlog lines`. Property tests. Benchmarks. | Warm indexing runs at 5 GiB/s or more. Engine memory (index plus caches) for a 10 GB, 100M-line file stays under 100 MB. A random line fetched warm takes under 1 ms. A 2 GB `.gz` is readable while it decompresses. |
+| **M2 Main view** ★ | | M | `LogView` scroller. Line numbers. Horizontal scroll and long-line truncation. Keyboard navigation (arrows, PgUp/PgDn, Home/End, `j`/`k`/`g`/`G` with counts). Selection and copy. Open via dialog, CLI or drag-and-drop. Status bar with indexing progress. Follow mode. | A 10 GB file shows its first screen in under 200 ms and scrolls smoothly. Jump to line is instant. `tail -f` keeps up with a writer. **User review.** |
+| **M3 Search and filtered view v1** ★ | | L | `grep-searcher` spike, then the engine. Modes and options. Background, parallel, progressive, cancellable search. Filtered view with click-to-jump. In-line highlighting. Overview bar. Quick Find. Auto-refresh. Inline regex errors. Search history. | A literal search over 10 GB runs at close to `rg` speed. The UI keeps its frame rate. A new search cancels the old one in about 50 ms. **The view review sets the M5 backlog.** |
+| **M4 glogg parity, v0.1** | | L | Highlighters. Marks. Tabs. Recent files with positions. Settings (font, theme, density). Session restore. Encoding picker. macOS release build. | Used daily instead of glogg. Tag `v0.1.0`. |
+| **M5 View iteration** ★ | Ongoing | — | From the M3 feedback. Likely: filter stack, context lines, timestamps (go-to-time, histogram), multiple filtered views. | Agreed per iteration. |
+| **M6 XML objects and 3GPP pack** ★ | | L | Generic XML object index driven by pack rules, saved to the cache. Breadcrumb. Path search, plus class and attribute queries. Object tree. References. Detail pane. Pack discovery v1 (`[packs] paths`, `MLOG_PACK_PATH`, schema v1, `extends`, Packs settings page, `mlog packs list`, `check`, `add`, `update` and `init`, `docs/packs.md`). Create `nkendra/mlog-3gpp` with the bulk CM pack and fictional test files. | On a 20 GB bulk CM export, finding an object by DN pattern and jumping to it takes seconds. The breadcrumb shows the DN at the cursor. References are clickable. **User tests with real files.** |
+| **M7 Claude via MCP** ★ | | M | Query layer, including object tools and check results. Error templates. JSONL and object-class profiles. Redaction. Findings store and audit log. `mlog mcp` and the GUI endpoint. Findings panel. Public Claude Code plugin and generic skills. `mlog setup claude`. Off by default; `team.toml`. | Set up in three steps or fewer. Triage and "review these cells for inconsistent settings" both produce findings in mlog. **User reviews usefulness.** |
+| **M8 Plugins and checks** | | M | Pack rules v2 (parent classes, values and ranges, required attributes, reference consistency). Plugin protocol and host API. Python helper library. Plugin capabilities in the UI and through MCP. `[[tools]]` and `[[decoders]]`. Trust prompts. `mlog plugins test`. `mlog-plugin-authoring` skill. Example plugin. | Claude Code writes a working plugin from a short description, and teammates get it with `git pull`. A Python plugin meets the speed targets. |
+| **M9 Records and tables** ★ | | L | CSV and flat XML record scanners. CSV/TSV table view with filters, sorting and a row detail pane. Object table view. | A multi-GB CSV filters by column. Every cell in a 20 GB export appears in one sortable table. **User tests with real data.** |
+| **M10 gzip v2 (optional)** | | M | Only if v1's disk use or open time hurts. Checkpoint index, random access, parallel search. | A 20 GB `.gz` opens without a full copy. A random line appears in under 50 ms. |
+| **M11 Decision: in-app assistant** | | M–L | If approved: Messages API client, agent loop, Ask panel, "Triage errors" button, cost display and caps, keychain auth. | Agreed at the gate. |
+| **M12 Find and replace** | | M | Transform engine. Replace dialog with preview. Redaction presets. Column-scoped replace. | Replacing across 10 GB writes a correct new file, checked against `sed`. |
+
+## Decision log
+
+**2026-12-14, design review and the user's answers:**
+
+- Rust with egui. MIT licence, with a clean-room rule against using glogg's source.
+- The design review produced decisions D1 to D18 (`architecture.md` section 13).
+- Vendor knowledge and proprietary tools stay out of this repo. They are shared through an
+  internal git repo.
+- Generic 3GPP support goes in a separate public repo, `nkendra/mlog-3gpp`. mlog keeps the
+  generic engine.
+- The first domain format is 3GPP bulk CM XML with nested managed objects. Files are 10 to 20 GB
+  uncompressed, often gzipped, on local disks.
+- Claude: MCP first, with easy setup, not necessarily early. The user may send excerpts to the
+  API; public users generally may not, so Claude features are off by default.
+- Plugins may be written in Python, provided they're fast.
+- CSV uses our own lightweight engine; DuckDB is a possible future plugin.
+- macOS first. Linux and Windows are not targets for now, and CI runs on macOS only. Code stays
+  portable.
+
+**2026-12-14, M0 done.** Baselines are in `benchmarks.md`. Two targets changed as a result, and
+the user approved both:
+
+- Indexing speed: "about `wc -l` speed" became "5 GiB/s or more, warm". macOS `wc -l` reaches
+  only 1 GiB/s, while page-cache reads reach 10.8 GiB/s and `rg` about 9 GiB/s.
+- Memory: the 100 MB limit applies to the engine (index plus caches). The empty eframe window
+  alone uses about 110 MB of process memory.
+
+## Risks
+
+| Risk | Mitigation |
+|---|---|
+| egui text: CJK glyphs, font fallback, no complex shaping. | Configure fallback fonts in M2 and test with a CJK fixture. |
+| Layout cost of long or many visible lines. | Cap per-line layout and cache galleys. |
+| `grep-searcher` doesn't fit incremental, range-based search. | Spike first in M3; fall back to our own chunked engine. |
+| Slow disk reads stall rendering. | Files are local, so synchronous cached reads should do. Add async fetching only if measurements show stalls. |
+| The object index is too large for the biggest exports. | Compact encoding, saved to disk. Measure in M6 on generated 20 GB files. |
+| Exports vary in ways the object rules don't cover. | Rules are declarative and packs can override them. Test against real files in `testdata/private/`. |
+| Python plugins are too slow. | Push whole-file work into Rust and batch results. Measure in M8. |
+| Plugins run code from a shared repo. | Only from paths you added, confirmed on first run and on updates, in separate processes. |
+| Sensitive data sent to an API. | Off by default, redaction, audit log, MCP first. |
+| Portability erodes while CI covers only macOS. | Portability rules in `architecture.md` section 11. Re-add CI platforms before supporting them. |
+| Scope creep before the basics are solid. | Parity (M4) comes before objects, Claude and tables, with review gates. |
+
+## Future decisions
+
+- **M11:** whether to build the in-app assistant.
+- **After M1:** whether gzip v2 is needed.
+- **After M9:** whether a DuckDB plugin is feasible and worth it.
+- **Later:** when to support Linux and Windows.

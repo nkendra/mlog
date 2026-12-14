@@ -1,0 +1,18 @@
+[package]
+name = "mlog-gen"
+description = "Generates fictional test data (logs, CSV, JSON Lines, nested XML) for mlog tests and benchmarks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+flate2 = "1.1.11"
+
+[dev-dependencies]
+csv = "1.4.0"
+quick-xml = "0.42.0"
+serde_json = "1.0.157"
