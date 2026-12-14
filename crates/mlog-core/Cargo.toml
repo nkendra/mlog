@@ -1,0 +1,11 @@
+[package]
+name = "mlog-core"
+description = "GUI-independent engine for mlog: file access, line index, search, marks and filters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]

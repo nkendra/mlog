@@ -1,0 +1,19 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Large generated log fixtures (see docs/architecture.md, "Testing")
+/testdata/generated/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editors / IDEs
+.idea/
+.vscode/
+*.swp
+*~
+
+# Local Claude Code settings
+.claude/settings.local.json

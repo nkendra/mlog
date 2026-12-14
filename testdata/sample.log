@@ -1,0 +1,15 @@
+2026-01-15 08:00:01.103 INFO  [main] Server starting, version 2.4.1
+2026-01-15 08:00:01.287 INFO  [config] Loaded configuration from /etc/app/app.conf
+2026-01-15 08:00:01.512 DEBUG [db] Opening connection pool (size=8)
+2026-01-15 08:00:01.940 INFO  [db] OpenConnection id=1 host=db01
+2026-01-15 08:00:02.011 INFO  [db] OpenConnection id=2 host=db01
+2026-01-15 08:00:02.376 WARN  [cache] Cache miss ratio high: 0.82
+2026-01-15 08:00:03.004 INFO  [http] Listening on 0.0.0.0:8080
+2026-01-15 08:00:07.650 INFO  [http] GET /api/users 200 12ms
+2026-01-15 08:00:07.912 ERROR [http] GET /api/orders 500 3ms: upstream timeout
+2026-01-15 08:00:08.120 WARN  [http] Retrying request id=7f3a (attempt 2)
+2026-01-15 08:00:08.455 INFO  [http] GET /api/orders 200 340ms
+2026-01-15 08:00:30.002 DEBUG [db] CloseConnection id=2
+2026-01-15 08:00:30.010 INFO  [db] CloseConnection id=1
+2026-01-15 08:00:31.700 ERROR [main] Unhandled exception: connection reset by peer
+2026-01-15 08:00:31.701 INFO  [main] Shutting down
