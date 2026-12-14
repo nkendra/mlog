@@ -3,9 +3,11 @@
 A fast log file explorer for very large files: a modern successor to
 [glogg](https://github.com/nickbnf/glogg).
 
-> **Status: pre-alpha.** The design and plan are written and the foundations (milestone M0) are
-> in place: an empty application window, a test-data generator and benchmark baselines. There is
-> no file viewer yet. See [docs/plan.md](docs/plan.md) for progress.
+> **Status: pre-alpha.** The big-file engine (milestone M1) works: it indexes multi-GB files at
+> about 6 GiB/s and follows growth, truncation and rotation. It is usable from the command line.
+> The GUI is still an empty window; the file viewer arrives in M2. See
+> [docs/plan.md](docs/plan.md) for progress and [docs/benchmarks.md](docs/benchmarks.md) for
+> numbers.
 
 ## Why
 
@@ -48,6 +50,14 @@ Install Rust with [rustup](https://rustup.rs), then:
 cargo build --release
 cargo run -p mlog
 cargo test --workspace
+```
+
+Command-line use (more subcommands will follow):
+
+```sh
+mlog index app.log            # line count, longest line, encoding, indexing speed
+mlog lines app.log 1000 20    # print lines 1000 to 1019
+mlog gunzip app.log.gz        # write app.log next to it (via app.log.partial); never overwrites
 ```
 
 ## Test data

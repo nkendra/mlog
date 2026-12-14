@@ -79,6 +79,51 @@ is opened.
 - **Cold cache.** Not measured yet: it needs `sudo purge` between runs. M1 adds cold-read numbers,
   which depend on the SSD more than on mlog.
 
+## M1 results (2026-12-14)
+
+### Indexing (`mlog index FILE`, release build)
+
+| File | Lines | Time | Throughput | Index memory | Peak process memory |
+|---|---|---|---|---|---|
+| 5 GiB log, fully cached | 48,556,060 | 0.77 s | 6.5 GiB/s | 8.0 MiB | 29 MB |
+| 10 GiB log, partly cached | 97,042,511 | 3.04 s | 3.3 GiB/s | 16.0 MiB | 35 MB |
+
+- Line counts match `wc -l`.
+- The first version, on a single thread, managed 4.6 GiB/s: 0.33 s of read calls plus 0.74 s of
+  scanning. Reading the next 4 MiB chunk on a second thread while scanning the current one
+  overlaps the two, giving 6.5 GiB/s.
+- At 10 GiB the page cache can't hold the whole file next to everything else on this 24 GB
+  machine, so part is read from the SSD. `cat > /dev/null` takes 3.28 s on the same file:
+  indexing runs at the speed the file can be read.
+
+### Engine micro-benchmarks (`cargo bench -p mlog-core --bench index`)
+
+256 MiB file, warm:
+
+| Benchmark | Time | Throughput |
+|---|---|---|
+| Index the whole file | 30.4 ms | 8.2 GiB/s |
+| Fetch one random line (find it, then read it) | 7.8 µs | — |
+| Find 60 consecutive lines at a random position | 9.3 µs | — |
+
+### gzip v1 (`mlog gunzip`, `zlib-rs` backend)
+
+- A 424 MiB `.gz` decompressed to 2.00 GiB in 2.5 s (807 MiB/s).
+- The size estimate, from the first 8 MiB of output, was 1.96 GiB (2% low).
+- While it ran, the `.partial` file could be read and indexed: 0.30 GiB, 2.9M lines.
+- The output matched `gzip -dc` byte for byte.
+- At this rate, a 20 GB export takes about 25 s to decompress in full, and the top is
+  readable at once. The real cost is disk space (20 GB).
+
+### M1 exit criteria
+
+| Criterion | Result |
+|---|---|
+| Warm indexing at 5 GiB/s or more | 6.5 GiB/s (5 GiB, fully cached); at the read limit when not cached |
+| Engine memory under 100 MB for 10 GB / 100M lines | 16 MiB index; 35 MB for the whole CLI process |
+| Random line fetched warm in under 1 ms | 7.8 µs |
+| A 2 GB `.gz` readable while it decompresses | Yes; fully decompressed in 2.5 s |
+
 ## Reproducing
 
 ```sh

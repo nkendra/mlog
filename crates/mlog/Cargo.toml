@@ -9,5 +9,6 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
 eframe = "0.38.0"
 mlog-core = { path = "../mlog-core" }

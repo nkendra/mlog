@@ -70,7 +70,7 @@ Dependencies point one way: `mlog` → `mlog-ai` → `mlog-core`. Nothing depend
  │ mlog-core (sync, no GUI/net) │◄─────┤ mlog-ai (tokio lives here)     │
  │ source: positional reads,    │      │ MCP server (stdio + localhost) │
  │   block cache, change poll,  │      │ plugin tools re-exported       │
- │   gzip (cache, then index)   │      │ Claude Messages API client     │
+ │   gzip (copy, then index)    │      │ Claude Messages API client     │
  │ index: RecordIndex (sparse)  │      │ agent loop, cost tracking      │
  │   newline | csv | xml-elem   │      └────────────────────────────────┘
  │ decode: utf-8/latin-1(/utf16)│
@@ -101,10 +101,28 @@ Dependencies point one way: `mlog` → `mlog-ai` → `mlog-core`. Nothing depend
   - Growth extends the indexes.
   - A shrink or an identity change triggers a reload, and the UI says what happened.
   - OS file-change events (`notify`) may be added later as a latency hint, never for correctness.
-- **gzip, v1.** Decompress in the background into a cache file. The rest of the engine sees a
+- **gzip, v1.** Decompress in the background into an ordinary file that the user can see and
+  owns. mlog keeps no hidden copies, so it leaves nothing behind. The rest of the engine sees a
   growing file, so the top is viewable at once.
-  - The cache is reused while the `.gz` is unchanged.
-  - It is evicted oldest-first under a size cap.
+  - **Ask first.** Opening `app.log.gz` asks whether to write `app.log` next to it, showing the
+    estimated size and the free space. The choices are: decompress here, choose another
+    location, or cancel. A setting can make "decompress here" the default.
+  - **Partial files.** Output goes to `app.log.partial` and is renamed to `app.log` when it is
+    complete, so an incomplete file never carries the final name. Cancelling, or closing the
+    tab before decompression finishes, deletes the partial file. After a crash, opening the
+    `.gz` again finds the leftover `.partial` and offers to delete it.
+  - **Existing output.** If `app.log` already exists, mlog offers to open it as it is. The
+    gzip trailer records the size modulo 4 GiB. If the file's size agrees, it is almost
+    certainly a complete copy, and mlog says so. Otherwise, mlog shows both files' sizes and
+    modification times and lets the user decide (a multi-member file can disagree even when
+    complete). mlog never overwrites a file without asking.
+  - **Failures.** If the folder is read-only, mlog says so and offers another location. If the
+    disk fills, decompression stops, the part written so far stays viewable, and mlog explains
+    what happened.
+  - **No prompts outside the GUI.** CLI and MCP never prompt: the CLI takes an explicit output
+    path (`mlog gunzip`), and MCP tools work on files that are already decompressed.
+  - The estimated size comes from the compression ratio of the first few MiB. The gzip trailer
+    stores the size modulo 4 GiB, so it can't be trusted for large files.
   - Concatenated (multi-member) gzip files are supported.
 - **gzip, v2 (optional, only if v1's disk use or open time hurts).** During the same pass, save a
   checkpoint every ~16 MB of output: the compressed-stream position plus the 32 KB of history
@@ -187,7 +205,7 @@ Dependencies point one way: `mlog` → `mlog-ai` → `mlog-core`. Nothing depend
 ### 5.6 Threading
 
 Each job (index, search, profile, transform) runs on worker threads and has a cancellation
-token. It sends progress and results over channels (`crossbeam-channel`). Workers wake the UI
+token. It sends progress and results over channels (`std::sync::mpsc`). Workers wake the UI
 through a `Notifier` callback (`Box<dyn Fn() + Send + Sync>`), which the GUI wires to
 `ctx.request_repaint()`, so the engine never depends on egui.
 
@@ -467,7 +485,7 @@ possible without a rewrite:
 | D10 | `tokio` only in `mlog-ai`. | Keeps the engine simple and synchronous. |
 | D11 | UTF-8 and ASCII-compatible encodings first. | UTF-16 needs a different newline scan. |
 | D12 | Timestamp support in the engine. | Triage needs time context and histograms. |
-| D13 | gzip through a decompressed cache, with a random-access index optional. | Files are 10 to 20 GB uncompressed, so a cache copy is practical. |
+| D13 | gzip through a decompressed copy next to the `.gz`, written only after asking; a random-access index is optional. | Files are 10 to 20 GB uncompressed, so a copy is practical. A visible file the user owns can't be orphaned, unlike a hidden cache (user decision, 2026-12-14). |
 | D14 | Packs and out-of-process plugins in separate repos. | Proprietary and domain-specific content stays out of mlog. |
 | D15 | A generic XML object index in mlog, with the 3GPP rules in `mlog-3gpp`. | It needs Rust speed. Most users don't need 3GPP. |
 | D16 | MCP first; in-app assistant decided at M11. | Least to build, and it uses the existing Claude Code setup. |
@@ -482,7 +500,7 @@ Candidates. Check the current version and API with the compiler and docs when ad
 |---|---|
 | GUI | `eframe`, `egui` |
 | Byte search, regex | `memchr`, `regex`, `grep-searcher`, `grep-regex` |
-| Parallelism, channels | `rayon`, `crossbeam-channel` |
+| Parallelism, channels | `rayon`, `std::sync::mpsc` (crossbeam-channel only if select is needed) |
 | XML, JSON, CSV | `quick-xml`, `serde_json`, `csv-core` (tests: `csv`) |
 | gzip | `flate2` (v2 needs zlib's raw inflate API) |
 | Encodings | `encoding_rs`, `chardetng` |

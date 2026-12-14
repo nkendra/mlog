@@ -39,7 +39,7 @@ mlog adds a detail pane (the selected record, pretty-printed), a findings panel,
 | P0 | Open from the command line, a file dialog, or drag-and-drop. |
 | P0 | Reopen the last file on launch when started with no argument. |
 | P0 | Reload on demand. Detect growth, truncation and replacement, and say what happened. |
-| P0 | Open `.gz` files directly. The top is readable while the rest decompresses. |
+| P0 | Open `.gz` files directly. mlog asks before writing a decompressed copy next to the file (or in a chosen folder). The top is readable while the rest decompresses. |
 | P0 | Handle LF, CRLF and mixed line endings. |
 | P1 | Multiple files open at once, in tabs. |
 | P1 | A recent-files list that remembers scroll position and filters per file. |

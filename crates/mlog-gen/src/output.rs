@@ -11,7 +11,7 @@ type Sink = BufWriter<Box<dyn Write>>;
 
 pub enum Output {
     Plain(Sink),
-    Gzip(GzEncoder<Sink>),
+    Gzip(Box<GzEncoder<Sink>>),
 }
 
 impl Output {
@@ -23,7 +23,7 @@ impl Output {
         };
         let sink = BufWriter::with_capacity(1 << 20, inner);
         Ok(if gzip {
-            Output::Gzip(GzEncoder::new(sink, Compression::default()))
+            Output::Gzip(Box::new(GzEncoder::new(sink, Compression::default())))
         } else {
             Output::Plain(sink)
         })
@@ -32,7 +32,7 @@ impl Output {
     pub fn writer(&mut self) -> &mut dyn Write {
         match self {
             Output::Plain(sink) => sink,
-            Output::Gzip(encoder) => encoder,
+            Output::Gzip(encoder) => encoder.as_mut(),
         }
     }
 
@@ -41,7 +41,7 @@ impl Output {
     pub fn finish(self) -> io::Result<()> {
         match self {
             Output::Plain(mut sink) => sink.flush(),
-            Output::Gzip(encoder) => encoder.finish()?.flush(),
+            Output::Gzip(encoder) => (*encoder).finish()?.flush(),
         }
     }
 }

@@ -40,6 +40,8 @@ and other repos supply only rules and plugins.
   milestone status in `docs/plan.md` current.
 - `testdata/`: small fixtures. `testdata/generated/` (big generated files) and
   `testdata/private/` (real files) are git-ignored.
+- `staging/` (git-ignored): the user's local checklist of things to test and confirm, and
+  where to resume. Read it at the start of a session and update it at the end.
 
 ## Commands
 
@@ -52,6 +54,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo bench -p mlog-core                       # criterion benchmarks
 cargo run --release -p mlog-gen -- log --size 1G --out testdata/generated/app-1g.log
 cargo run --release -p mlog-gen -- --help      # formats: log, csv, jsonl, xml (all take --gzip)
+cargo run --release -p mlog -- index FILE           # index a file; report lines and speed
+cargo run --release -p mlog -- lines FILE 100 20    # print lines 100-119
+cargo run --release -p mlog -- gunzip FILE.gz       # decompress next to the .gz via .partial
 ```
 
 CI (`.github/workflows/ci.yml`) runs `fmt --check`, clippy with `-D warnings`, and tests on

@@ -8,6 +8,9 @@
 # Real or proprietary files for local testing only. Never commit these (see CLAUDE.md).
 /testdata/private/
 
+# Local review notes and checklists between work sessions. Never committed.
+/staging/
+
 # OS
 .DS_Store
 Thumbs.db

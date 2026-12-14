@@ -1,8 +1,20 @@
 //! GUI-independent engine for mlog.
 //!
-//! This crate will hold everything that is not drawing: memory-mapped file access, the line
-//! index, search and filtering, marks, highlighters and follow/tail handling. It must not
-//! depend on any GUI crate. See `docs/architecture.md`.
+//! Everything that isn't drawing: file access through positional reads and a block cache, the
+//! sparse record index, change detection, text decoding and gzip. Later: search, marks,
+//! highlighters, the XML object index, packs and the query layer. This crate never depends on a
+//! GUI, async or network crate. See `docs/architecture.md`, section 5.
+
+pub mod decode;
+pub mod document;
+pub mod gzip;
+pub mod index;
+pub mod platform;
+pub mod source;
+
+pub use document::{Document, DocumentOptions, FileEvent, Line, Notifier, Snapshot, Status};
+pub use index::RecordIndex;
+pub use source::Source;
 
 /// The version of mlog, as set in the workspace `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

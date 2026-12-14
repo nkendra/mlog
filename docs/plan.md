@@ -12,7 +12,7 @@ and the internal packs repo happens alongside the milestone that needs it.
 | Milestone | Status | Size | Scope | Exit criteria |
 |---|---|---|---|---|
 | **M0 Foundations** | Done | S | Install Rust. Add eframe and egui; a window opens. CI on macOS. `mlog-gen` (logs, CSV, JSONL, nested XML; fictional; optional gzip). Criterion bench harness. `rg`, `grep` and `wc` baselines. | An empty window runs. `mlog-gen` produces a 5 GB log. Baselines are recorded in `benchmarks.md`. |
-| **M1 Big-file engine** | | M | Source: positional reads, block cache, change polling. Sparse `RecordIndex` with the newline scanner, incremental growth, truncation and rotation detection. UTF-8 and Latin-1. gzip v1. CLI `mlog index` and `mlog lines`. Property tests. Benchmarks. | Warm indexing runs at 5 GiB/s or more. Engine memory (index plus caches) for a 10 GB, 100M-line file stays under 100 MB. A random line fetched warm takes under 1 ms. A 2 GB `.gz` is readable while it decompresses. |
+| **M1 Big-file engine** | Done | M | Source: positional reads, block cache, change polling. Sparse `RecordIndex` with the newline scanner, incremental growth, truncation and rotation detection. UTF-8 and Latin-1. gzip v1. CLI `mlog index` and `mlog lines`. Property tests. Benchmarks. | Warm indexing runs at 5 GiB/s or more. Engine memory (index plus caches) for a 10 GB, 100M-line file stays under 100 MB. A random line fetched warm takes under 1 ms. A 2 GB `.gz` is readable while it decompresses. |
 | **M2 Main view** ★ | | M | `LogView` scroller. Line numbers. Horizontal scroll and long-line truncation. Keyboard navigation (arrows, PgUp/PgDn, Home/End, `j`/`k`/`g`/`G` with counts). Selection and copy. Open via dialog, CLI or drag-and-drop. Status bar with indexing progress. Follow mode. | A 10 GB file shows its first screen in under 200 ms and scrolls smoothly. Jump to line is instant. `tail -f` keeps up with a writer. **User review.** |
 | **M3 Search and filtered view v1** ★ | | L | `grep-searcher` spike, then the engine. Modes and options. Background, parallel, progressive, cancellable search. Filtered view with click-to-jump. In-line highlighting. Overview bar. Quick Find. Auto-refresh. Inline regex errors. Search history. | A literal search over 10 GB runs at close to `rg` speed. The UI keeps its frame rate. A new search cancels the old one in about 50 ms. **The view review sets the M5 backlog.** |
 | **M4 glogg parity, v0.1** | | L | Highlighters. Marks. Tabs. Recent files with positions. Settings (font, theme, density). Session restore. Encoding picker. macOS release build. | Used daily instead of glogg. Tag `v0.1.0`. |
@@ -21,7 +21,7 @@ and the internal packs repo happens alongside the milestone that needs it.
 | **M7 Claude via MCP** ★ | | M | Query layer, including object tools and check results. Error templates. JSONL and object-class profiles. Redaction. Findings store and audit log. `mlog mcp` and the GUI endpoint. Findings panel. Public Claude Code plugin and generic skills. `mlog setup claude`. Off by default; `team.toml`. | Set up in three steps or fewer. Triage and "review these cells for inconsistent settings" both produce findings in mlog. **User reviews usefulness.** |
 | **M8 Plugins and checks** | | M | Pack rules v2 (parent classes, values and ranges, required attributes, reference consistency). Plugin protocol and host API. Python helper library. Plugin capabilities in the UI and through MCP. `[[tools]]` and `[[decoders]]`. Trust prompts. `mlog plugins test`. `mlog-plugin-authoring` skill. Example plugin. | Claude Code writes a working plugin from a short description, and teammates get it with `git pull`. A Python plugin meets the speed targets. |
 | **M9 Records and tables** ★ | | L | CSV and flat XML record scanners. CSV/TSV table view with filters, sorting and a row detail pane. Object table view. | A multi-GB CSV filters by column. Every cell in a 20 GB export appears in one sortable table. **User tests with real data.** |
-| **M10 gzip v2 (optional)** | | M | Only if v1's disk use or open time hurts. Checkpoint index, random access, parallel search. | A 20 GB `.gz` opens without a full copy. A random line appears in under 50 ms. |
+| **M10 gzip v2 (optional)** | Deferred | M | Only if v1's disk use or open time hurts. Checkpoint index, random access, parallel search. | A 20 GB `.gz` opens without a full copy. A random line appears in under 50 ms. |
 | **M11 Decision: in-app assistant** | | M–L | If approved: Messages API client, agent loop, Ask panel, "Triage errors" button, cost display and caps, keychain auth. | Agreed at the gate. |
 | **M12 Find and replace** | | M | Transform engine. Replace dialog with preview. Redaction presets. Column-scoped replace. | Replacing across 10 GB writes a correct new file, checked against `sed`. |
 
@@ -52,6 +52,25 @@ the user approved both:
 - Memory: the 100 MB limit applies to the engine (index plus caches). The empty eframe window
   alone uses about 110 MB of process memory.
 
+**2026-12-14, gzip v1 storage.** A hidden cache in `~/Library/Caches/mlog` could leave large
+orphaned files behind. Instead, mlog asks, then writes the decompressed copy next to the `.gz`
+(or in a folder the user chooses), using a `.partial` name until it is complete
+(`architecture.md` section 5.1, D13). The prompt itself arrives with the M2 open flow. M1
+builds the engine part and `mlog gunzip`. The saved M6 object index raises the same question,
+which will be decided at M6.
+
+**2026-12-14, M1 done.** Results are in `benchmarks.md`. All four exit criteria are met. Notes:
+
+- The `mlog` binary has `index`, `lines` and `gunzip` subcommands. `mlog gunzip` never
+  overwrites a file and never prompts: it stops with an explanation, and `--force` overrides.
+- The engine API for the GUI is `Document`: a background worker that indexes, polls every
+  250 ms, and reloads after truncation, an in-place rewrite or rotation.
+- Windows file identity and free disk space are stubs until Windows becomes a target.
+
+**2026-12-14, gzip v2 deferred.** The user chose to keep gzip v1, a decompressed copy written to
+disk. A 20 GB export decompresses in about 25 s and the top is readable at once. M10 is
+revisited only if disk space becomes a problem.
+
 ## Risks
 
 | Risk | Mitigation |
@@ -70,7 +89,9 @@ the user approved both:
 
 ## Future decisions
 
+- **Before M4's release build:** how teammates install mlog. Builds from source run as they are.
+  A downloaded binary needs Developer ID signing and notarization (an Apple Developer account),
+  or Gatekeeper blocks it.
 - **M11:** whether to build the in-app assistant.
-- **After M1:** whether gzip v2 is needed.
 - **After M9:** whether a DuckDB plugin is feasible and worth it.
 - **Later:** when to support Linux and Windows.
