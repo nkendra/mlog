@@ -19,6 +19,8 @@ pub struct Store {
     pub packs: Option<PathBuf>,
     /// Where object indexes are kept.
     pub cache: Option<PathBuf>,
+    /// The data folder: findings and the audit log of Claude's tool calls.
+    pub data: Option<PathBuf>,
 }
 
 impl Store {
@@ -33,6 +35,7 @@ impl Store {
                 state: Some(dirs.data_local_dir().join("state.toml")),
                 packs: Some(dirs.config_dir().join("packs")),
                 cache: Some(dirs.cache_dir().to_path_buf()),
+                data: Some(dirs.data_local_dir().to_path_buf()),
             },
             None => Store::default(),
         }
@@ -44,7 +47,22 @@ impl Store {
             state: Some(dir.join("state.toml")),
             packs: Some(dir.join("packs")),
             cache: Some(dir.join("cache")),
+            data: Some(dir.to_path_buf()),
         }
+    }
+
+    /// Where findings are kept.
+    pub fn findings(&self) -> mlog_core::findings::Store {
+        let dir = match &self.data {
+            Some(dir) => dir.join("findings"),
+            None => std::env::temp_dir().join("mlog-findings"),
+        };
+        mlog_core::findings::Store::new(dir)
+    }
+
+    /// The audit log of Claude's tool calls.
+    pub fn audit_log(&self) -> Option<PathBuf> {
+        self.data.as_ref().map(|d| d.join("audit.jsonl"))
     }
 
     /// Folders to look for packs in: the settings' `[packs] paths`, then `MLOG_PACK_PATH`,

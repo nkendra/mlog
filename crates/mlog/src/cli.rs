@@ -90,6 +90,15 @@ pub enum Command {
         #[command(subcommand)]
         command: PacksCommand,
     },
+    /// Serve mlog's tools to Claude Code over MCP (stdin and stdout). Claude Code starts this;
+    /// set it up with `mlog setup claude`.
+    Mcp,
+    /// Set up an integration. `mlog setup claude` explains what Claude can see, and with
+    /// --apply turns Claude on in mlog's settings and registers `mlog mcp` with Claude Code.
+    Setup {
+        #[command(subcommand)]
+        target: SetupTarget,
+    },
     /// Decompress a .gz file to a visible file next to it (or to --out), via a .partial file.
     Gunzip {
         file: PathBuf,
@@ -100,6 +109,18 @@ pub enum Command {
         /// warning.
         #[arg(long)]
         force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum SetupTarget {
+    Claude {
+        /// Make the changes, rather than only saying what they would be.
+        #[arg(long)]
+        apply: bool,
+        /// Claude Code's scope for the server: user (all projects), project or local.
+        #[arg(long, default_value = "user")]
+        scope: String,
     },
 }
 
@@ -124,6 +145,10 @@ pub fn run(command: Command) -> ExitCode {
             rebuild,
         } => objects_cmd(&file, pack, find, anchored, ignore_case, at, max, rebuild),
         Command::Packs { command } => packs_cmd(command),
+        Command::Mcp => mcp(),
+        Command::Setup {
+            target: SetupTarget::Claude { apply, scope },
+        } => setup_claude(apply, &scope),
         Command::Index { file } => index_file(&file),
         Command::Lines {
             file,
@@ -652,4 +677,132 @@ fn packs_cmd(command: PacksCommand) -> io::Result<()> {
             Ok(())
         }
     }
+}
+
+/// `mlog mcp`: the MCP server on stdin and stdout. Nothing else may write to stdout.
+fn mcp() -> io::Result<()> {
+    let store = Store::default_location();
+    let (settings, problem) = store.load_settings();
+    if let Some(problem) = problem {
+        eprintln!("mlog: {problem}");
+    }
+    if !settings.claude.enabled {
+        return Err(io::Error::other(
+            "Claude is off in mlog's settings. Run `mlog setup claude` to see what turning it on \
+             means, then `mlog setup claude --apply`.",
+        ));
+    }
+    let state = store.load_state();
+    let mut known = state.open.clone();
+    known.extend(state.recent.iter().map(|r| r.path.clone()));
+    let workspace = mlog_core::query::Workspace::new(mlog_core::query::Options {
+        packs: store.discover_packs(&settings),
+        objects_cache: store.objects_cache(),
+        findings: store.findings(),
+        redact: settings.claude.redact.clone(),
+        limits: mlog_core::query::Limits::default(),
+        index_wait: Duration::from_secs(120),
+        known_files: known,
+    })
+    .map_err(io::Error::other)?;
+    let audit = if settings.claude.no_audit {
+        None
+    } else {
+        store.audit_log().map(mlog_ai::Audit::new)
+    };
+    mlog_ai::serve_stdio(mlog_ai::MlogServer::new(workspace, audit)).map_err(io::Error::other)
+}
+
+/// `mlog setup claude`: explains, and with `apply`, turns Claude on and registers the server.
+fn setup_claude(apply: bool, scope: &str) -> io::Result<()> {
+    if !["user", "project", "local"].contains(&scope) {
+        return Err(io::Error::other("--scope is user, project or local"));
+    }
+    let exe = std::env::current_exe()?;
+    let store = Store::default_location();
+    let (mut settings, _) = store.load_settings();
+    let redact = &settings.claude.redact;
+    let mut masked = Vec::new();
+    for (on, what) in [
+        (redact.ip, "IP addresses"),
+        (redact.email, "email addresses"),
+        (redact.mac, "MAC addresses"),
+        (redact.tokens, "long tokens and keys"),
+    ] {
+        if on {
+            masked.push(what.to_string());
+        }
+    }
+    if !redact.custom.is_empty() {
+        masked.push(format!("{} custom patterns", redact.custom.len()));
+    }
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "With Claude on, Claude Code can ask mlog about files through MCP tools: search, count, \
+         read lines, summarise errors, and look up XML objects. mlog never sends a whole file. \
+         Each answer is at most about 20 KB, and it goes to Claude only when Claude asks for it.\n"
+    )?;
+    writeln!(
+        out,
+        "Replaced by pseudonyms before sending: {}.",
+        if masked.is_empty() {
+            "nothing".to_string()
+        } else {
+            masked.join(", ")
+        }
+    )?;
+    if let Some(audit) = store.audit_log().filter(|_| !settings.claude.no_audit) {
+        writeln!(out, "Every tool call is logged in {}.", audit.display())?;
+    }
+    writeln!(
+        out,
+        "Claude can write findings and marks, which mlog shows; nothing else is changed.\n"
+    )?;
+    let args = [
+        "mcp",
+        "add",
+        "--scope",
+        scope,
+        "mlog",
+        "--",
+        &exe.to_string_lossy(),
+        "mcp",
+    ];
+    if !apply {
+        writeln!(
+            out,
+            "To turn Claude on and register mlog with Claude Code, run:"
+        )?;
+        writeln!(out, "  mlog setup claude --apply")?;
+        writeln!(
+            out,
+            "which sets [claude] enabled = true in mlog's settings and runs:"
+        )?;
+        writeln!(out, "  claude {}", args.join(" "))?;
+        return Ok(());
+    }
+    settings.claude.enabled = true;
+    store.save_settings(&settings).map_err(io::Error::other)?;
+    writeln!(out, "Claude is on in mlog's settings.")?;
+    match std::process::Command::new("claude").args(args).status() {
+        Ok(status) if status.success() => {
+            writeln!(
+                out,
+                "mlog is registered with Claude Code. Start `claude` and ask it about a file."
+            )?;
+        }
+        Ok(status) => {
+            writeln!(out, "`claude mcp add` failed ({status}). Run it yourself:")?;
+            writeln!(out, "  claude {}", args.join(" "))?;
+        }
+        Err(_) => {
+            writeln!(
+                out,
+                "Claude Code (`claude`) wasn't found. Once it is installed, run:"
+            )?;
+            writeln!(out, "  claude {}", args.join(" "))?;
+        }
+    }
+    Ok(())
 }

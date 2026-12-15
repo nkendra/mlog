@@ -12,6 +12,7 @@ publish.workspace = true
 clap = { version = "4.6.10", features = ["derive"] }
 directories = "6"
 eframe = "0.38.0"
+mlog-ai = { path = "../mlog-ai" }
 mlog-core = { path = "../mlog-core" }
 rfd = { version = "0.18", default-features = false }
 # Already used by egui to read fonts; mlog uses it to check a font file before handing it over,

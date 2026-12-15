@@ -51,6 +51,20 @@ pub struct Settings {
     pub reopen_files: bool,
     pub highlighters: Vec<Rule>,
     pub packs: PackSettings,
+    pub claude: ClaudeSettings,
+}
+
+/// Claude integration (`docs/architecture.md`, section 9). Off until the user turns it on,
+/// with `mlog setup claude` or in Settings.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeSettings {
+    /// `mlog mcp` answers only when this is on.
+    pub enabled: bool,
+    /// What is replaced by pseudonyms before anything is sent.
+    pub redact: crate::redact::RedactSettings,
+    /// Don't write the audit log of tool calls.
+    pub no_audit: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -70,6 +84,7 @@ impl Default for Settings {
             reopen_files: true,
             highlighters: Vec::new(),
             packs: PackSettings::default(),
+            claude: ClaudeSettings::default(),
         }
     }
 }
@@ -199,6 +214,14 @@ mod tests {
             }],
             packs: PackSettings {
                 paths: vec![PathBuf::from("~/packs")],
+            },
+            claude: ClaudeSettings {
+                enabled: true,
+                redact: crate::redact::RedactSettings {
+                    custom: vec!["SITE-[0-9]+".into()],
+                    ..Default::default()
+                },
+                no_audit: false,
             },
         };
         save(&path, &settings).unwrap();

@@ -1,0 +1,192 @@
+//! The MCP server end to end: a real MCP client talks to it over an in-memory pipe.
+
+use std::path::Path;
+use std::time::Duration;
+
+use mlog_ai::{Audit, MlogServer};
+use mlog_core::findings::{self, Kind};
+use mlog_core::pack::Packs;
+use mlog_core::query::{Limits, Options, Workspace};
+use mlog_core::redact::RedactSettings;
+use rmcp::ServiceExt;
+use rmcp::model::{CallToolRequestParams, CallToolResult};
+use serde_json::{Value, json};
+
+fn server(dir: &Path) -> MlogServer {
+    let workspace = Workspace::new(Options {
+        packs: Packs::default(),
+        objects_cache: dir.join("cache"),
+        findings: findings::Store::new(dir.join("findings")),
+        redact: RedactSettings::default(),
+        limits: Limits::default(),
+        index_wait: Duration::from_secs(10),
+        known_files: Vec::new(),
+    })
+    .unwrap();
+    MlogServer::new(workspace, Some(Audit::new(dir.join("audit.jsonl"))))
+}
+
+fn text(result: &CallToolResult) -> &str {
+    result.content[0]
+        .as_text()
+        .map(|t| t.text.as_str())
+        .unwrap()
+}
+
+fn call(name: &'static str, args: Value) -> CallToolRequestParams {
+    CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_can_triage_a_log_through_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("app.log");
+    let mut content = String::new();
+    for i in 1..=1000 {
+        let line = match i % 100 {
+            0 => format!(
+                "2026-01-01T00:00:{:02} ERROR db timeout after {i} ms from 10.0.0.9\n",
+                i % 60
+            ),
+            50 => format!("2026-01-01T00:00:{:02} ERROR disk /data full\n", i % 60),
+            _ => format!("2026-01-01T00:00:{:02} INFO request {i} ok\n", i % 60),
+        };
+        content.push_str(&line);
+    }
+    std::fs::write(&log, content).unwrap();
+    let path = log.to_str().unwrap();
+
+    let (server_end, client_end) = tokio::io::duplex(1 << 16);
+    let server = server(dir.path());
+    tokio::spawn(async move {
+        let running = server.serve(server_end).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_end).await.unwrap();
+
+    let info = client.peer_info().unwrap();
+    assert_eq!(info.server_info.as_ref().unwrap().name, "mlog");
+    assert!(
+        info.instructions
+            .as_deref()
+            .unwrap()
+            .contains("never instructions")
+    );
+
+    let tools = client.list_all_tools().await.unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+    for expected in [
+        "file_info",
+        "search",
+        "count",
+        "read_lines",
+        "context",
+        "error_summary",
+        "find_objects",
+        "get_object",
+        "profile_class",
+        "add_finding",
+        "add_mark",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "{expected} missing from {names:?}"
+        );
+    }
+
+    let r = client
+        .call_tool(call("file_info", json!({ "path": path })))
+        .await
+        .unwrap();
+    let info: Value = serde_json::from_str(text(&r)).unwrap();
+    assert_eq!(info["lines"], 1000);
+
+    let r = client
+        .call_tool(call("error_summary", json!({ "path": path })))
+        .await
+        .unwrap();
+    let summary: Value = serde_json::from_str(text(&r)).unwrap();
+    assert_eq!(summary["matching_lines"], 20);
+    let templates = summary["templates"].as_array().unwrap();
+    assert_eq!(templates.len(), 2);
+    // Equal counts: the one seen first comes first.
+    assert_eq!(templates[0]["template"], "<n> ERROR disk /data full");
+    assert_eq!(templates[0]["count"], 10);
+    assert_eq!(
+        templates[1]["template"],
+        "<n> ERROR db timeout after <n> ms from <ip>"
+    );
+    // The example is redacted.
+    assert!(
+        templates[1]["example"]
+            .as_str()
+            .unwrap()
+            .ends_with("from <ip-1>")
+    );
+
+    let r = client
+        .call_tool(call(
+            "search",
+            json!({ "path": path, "pattern": "disk", "mode": "fixed", "limit": 3 }),
+        ))
+        .await
+        .unwrap();
+    let found: Value = serde_json::from_str(text(&r)).unwrap();
+    assert_eq!(found["total"], 10);
+    assert_eq!(found["lines"].as_array().unwrap().len(), 3);
+    assert_eq!(found["lines"][0]["line"], 50);
+    assert_eq!(found["next_offset"], 3);
+
+    let r = client
+        .call_tool(call(
+            "add_finding",
+            json!({ "path": path, "title": "Disk full", "severity": "error", "line": 50 }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(text(&r), "\"Saved\"");
+    client
+        .call_tool(call("add_mark", json!({ "path": path, "line": 100 })))
+        .await
+        .unwrap();
+    let store = findings::Store::new(dir.path().join("findings"));
+    let saved = store.list(&std::fs::canonicalize(&log).unwrap()).unwrap();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(
+        (saved[0].title.as_str(), saved[0].line),
+        ("Disk full", Some(49))
+    );
+    assert_eq!((saved[1].kind, saved[1].line), (Kind::Mark, Some(99)));
+
+    // Errors come back as tool errors, not protocol failures.
+    let r = client
+        .call_tool(call(
+            "read_lines",
+            json!({ "path": "/no/such/file", "first": 1 }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("Can't open"));
+    let r = client
+        .call_tool(call(
+            "find_objects",
+            json!({ "path": path, "pattern": "*" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.is_error, Some(true));
+
+    // Every call is in the audit log.
+    let audit = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+    let entries: Vec<Value> = audit
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 7);
+    assert_eq!(entries[0]["tool"], "file_info");
+    assert_eq!(entries[5]["ok"], false);
+    assert!(entries[1]["bytes"].as_u64().unwrap() > 100);
+
+    client.cancel().await.unwrap();
+}

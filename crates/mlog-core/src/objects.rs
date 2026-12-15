@@ -143,7 +143,7 @@ impl Rules {
     }
 }
 
-fn fnv(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in bytes {
         h ^= u64::from(b);
@@ -1144,6 +1144,51 @@ impl ObjectIndex {
             "{}(?:[<\"'\\s]|$)",
             parts.join(&regex::escape(self.rules.separator()))
         ))
+    }
+
+    /// How many objects each class has, by class number (one pass over the records).
+    pub fn class_counts(&self, cancel: &AtomicBool) -> io::Result<Vec<u64>> {
+        let mut counts = vec![0u64; self.meta.classes.len()];
+        let mut reader = RecordReader::new(&self.rec_path, self.count)?;
+        for i in 0..self.count {
+            if i % 65_536 == 0 && cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+            let o = reader.read(i)?;
+            if let Some(c) = counts.get_mut(o.class as usize) {
+                *c += 1;
+            }
+        }
+        Ok(counts)
+    }
+
+    /// The number of a class, by name.
+    pub fn class_number(&self, name: &str) -> Option<u16> {
+        self.meta
+            .classes
+            .iter()
+            .position(|c| c == name)
+            .map(|i| i as u16)
+    }
+
+    /// Objects of class `class`, in document order: up to `limit` of them, evenly spread if
+    /// there are more, given how many there are (`total`, from `class_counts`).
+    pub fn sample_class(&self, class: u16, total: u64, limit: usize) -> io::Result<Vec<Object>> {
+        let step = (total / limit.max(1) as u64).max(1);
+        let mut out = Vec::new();
+        let mut seen = 0u64;
+        let mut reader = RecordReader::new(&self.rec_path, self.count)?;
+        for i in 0..self.count {
+            let o = reader.read(i)?;
+            if o.class != class {
+                continue;
+            }
+            if seen.is_multiple_of(step) && out.len() < limit {
+                out.push(o);
+            }
+            seen += 1;
+        }
+        Ok(out)
     }
 
     /// The object whose path is exactly `path`.
