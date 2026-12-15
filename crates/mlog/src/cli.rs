@@ -150,6 +150,54 @@ pub enum Command {
         #[command(subcommand)]
         target: SetupTarget,
     },
+    /// Find and replace, or redact, into a new file: NAME.replaced.EXT next to FILE unless
+    /// --out or --in-place. Each line is changed on its own, like `sed 's/…/…/g'`.
+    Replace {
+        file: PathBuf,
+        /// What to find: a regex, unless -F or -W. Leave out to only redact.
+        pattern: Option<String>,
+        /// What to put in its place. In a regex, `$1` or `${name}` is a group and `$$` a dollar
+        /// sign.
+        #[arg(requires = "pattern")]
+        replacement: Option<String>,
+        /// Ignore case.
+        #[arg(short, long)]
+        ignore_case: bool,
+        /// The pattern is a fixed string.
+        #[arg(short = 'F', long, conflicts_with = "wildcard")]
+        fixed: bool,
+        /// The pattern is a wildcard (`*`, `?`, `[...]`).
+        #[arg(short = 'W', long)]
+        wildcard: bool,
+        /// Replace these values with pseudonyms such as <ip-1>, numbered in file order: any of
+        /// ip, email, mac, tokens, or all.
+        #[arg(long, value_delimiter = ',', value_name = "KINDS")]
+        redact: Vec<String>,
+        /// CSV or TSV: change only this column's fields (a name, or #N).
+        #[arg(long)]
+        column: Option<String>,
+        /// CSV or TSV: the delimiter (guessed if not given).
+        #[arg(long, short, requires = "column")]
+        delimiter: Option<String>,
+        /// CSV or TSV: the first record is data, not column names.
+        #[arg(long, requires = "column")]
+        no_header: bool,
+        /// Where to write.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Write over FILE itself, through a .partial file and a rename.
+        #[arg(long, conflicts_with = "out")]
+        in_place: bool,
+        /// Write over an existing output.
+        #[arg(long)]
+        force: bool,
+        /// Only count the changes (and show the first ones with --show); write nothing.
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+        /// Print the first N changed lines, before and after.
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        show: usize,
+    },
     /// Decompress a .gz file to a visible file next to it (or to --out), via a .partial file.
     Gunzip {
         file: PathBuf,
@@ -234,6 +282,55 @@ pub fn run(command: Command) -> ExitCode {
             max_bytes,
         } => print_lines(&file, first, count, max_bytes),
         Command::Gunzip { file, out, force } => gunzip(&file, out, force),
+        Command::Replace {
+            file,
+            pattern,
+            replacement,
+            ignore_case,
+            fixed,
+            wildcard,
+            redact,
+            column,
+            delimiter,
+            no_header,
+            out,
+            in_place,
+            force,
+            dry_run,
+            show,
+        } => {
+            let mode = if fixed {
+                search::Mode::Fixed
+            } else if wildcard {
+                search::Mode::Wildcard
+            } else {
+                search::Mode::Regex
+            };
+            let rule = pattern.map(|pattern| mlog_core::transform::Rule {
+                query: search::Query {
+                    pattern,
+                    mode,
+                    ignore_case,
+                    invert: false,
+                },
+                replacement: replacement.unwrap_or_default(),
+            });
+            replace_cmd(
+                &file,
+                ReplaceArgs {
+                    rule,
+                    redact,
+                    column,
+                    delimiter,
+                    no_header,
+                    out,
+                    in_place,
+                    force,
+                    dry_run,
+                    show,
+                },
+            )
+        }
         Command::Table {
             file,
             first,
@@ -1592,6 +1689,181 @@ fn table_cmd(path: &Path, args: TableArgs) -> io::Result<()> {
             format::count(row.record + 1 - skip),
             fields.join(" | ")
         )?;
+    }
+    Ok(())
+}
+
+struct ReplaceArgs {
+    rule: Option<mlog_core::transform::Rule>,
+    redact: Vec<String>,
+    column: Option<String>,
+    delimiter: Option<String>,
+    no_header: bool,
+    out: Option<PathBuf>,
+    in_place: bool,
+    force: bool,
+    dry_run: bool,
+    show: usize,
+}
+
+/// Redaction settings from `--redact` kinds.
+fn redact_kinds(kinds: &[String]) -> io::Result<Option<mlog_core::redact::RedactSettings>> {
+    use mlog_core::redact::RedactSettings;
+    if kinds.is_empty() {
+        return Ok(None);
+    }
+    let mut s = RedactSettings::none();
+    for kind in kinds {
+        match kind.trim() {
+            "ip" => s.ip = true,
+            "email" => s.email = true,
+            "mac" => s.mac = true,
+            "tokens" | "token" => s.tokens = true,
+            "all" => s = RedactSettings::default(),
+            other => {
+                return Err(io::Error::other(format!(
+                    "--redact takes ip, email, mac, tokens or all, not {other:?}"
+                )));
+            }
+        }
+    }
+    Ok(Some(s))
+}
+
+fn replace_cmd(path: &Path, args: ReplaceArgs) -> io::Result<()> {
+    use mlog_core::document::{Document, DocumentOptions};
+    use mlog_core::table;
+    use mlog_core::transform::{self, Spec, Transform};
+    let redact = redact_kinds(&args.redact)?;
+    let output = if args.dry_run {
+        None
+    } else if args.in_place {
+        Some(path.to_path_buf())
+    } else {
+        let out = args.out.unwrap_or_else(|| transform::default_output(path));
+        if std::fs::canonicalize(&out).ok() == std::fs::canonicalize(path).ok() {
+            return Err(io::Error::other(
+                "the output is the input; use --in-place to write over it",
+            ));
+        }
+        if out.exists() && !args.force {
+            return Err(io::Error::other(format!(
+                "{} exists; --force writes over it",
+                out.display()
+            )));
+        }
+        Some(out)
+    };
+    let started = Instant::now();
+    let doc = Document::open(path, DocumentOptions::default(), std::sync::Arc::new(|| {}))?;
+    while doc.status().indexing {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let snapshot = doc.snapshot();
+    let lines_seconds = started.elapsed().as_secs_f64();
+    let column = match &args.column {
+        None => None,
+        Some(name) => {
+            let mut sample = vec![0u8; 64 * 1024];
+            let n = snapshot.source.read_uncached(0, &mut sample)?;
+            sample.truncate(n);
+            let hint = args
+                .delimiter
+                .as_deref()
+                .map(parse_delimiter)
+                .transpose()?
+                .or_else(|| table::delimiter_for_name(path));
+            let mut dialect = table::sniff(&sample, hint);
+            if let Some(d) = &args.delimiter {
+                dialect.delimiter = parse_delimiter(d)?;
+            }
+            if args.no_header {
+                dialect.header = false;
+            }
+            let len = snapshot.index.read().unwrap().scanned_to();
+            let records = std::sync::Arc::new(table::scan(
+                &snapshot.source,
+                len,
+                &dialect,
+                &table::ScanProgress::default(),
+                &AtomicBool::new(false),
+            )?);
+            let first = table::read_rows(&snapshot, &records, &dialect, 0, 1, 1 << 20)?
+                .pop()
+                .map(|r| r.fields)
+                .unwrap_or_default();
+            let names: Vec<String> = if dialect.header {
+                first
+            } else {
+                (1..=first.len()).map(|i| i.to_string()).collect()
+            };
+            let index = mlog_core::table_query::column(&names, name).map_err(io::Error::other)?;
+            Some(transform::Column {
+                dialect,
+                records,
+                index,
+            })
+        }
+    };
+    let t = Transform::new(Spec {
+        rules: args.rule.into_iter().collect(),
+        redact,
+        column,
+    })
+    .map_err(io::Error::other)?;
+    let (progress, preview) = (table::ScanProgress::default(), std::sync::Mutex::default());
+    let run_started = Instant::now();
+    let summary = t.run(
+        &snapshot,
+        output.as_deref(),
+        args.show,
+        &progress,
+        &preview,
+        &AtomicBool::new(false),
+    )?;
+    let seconds = run_started.elapsed().as_secs_f64();
+    let mut out = io::stdout().lock();
+    for change in preview.into_inner().unwrap() {
+        writeln!(
+            out,
+            "{:>10}- {}",
+            format::count(change.line + 1),
+            change.before
+        )?;
+        writeln!(out, "{:>10}+ {}", "", change.after)?;
+    }
+    writeln!(
+        out,
+        "read:     {} lines, {} (lines indexed in {:.2} s)",
+        format::count(snapshot.line_count()),
+        format::bytes(summary.bytes_in),
+        lines_seconds
+    )?;
+    let mut changed = format!(
+        "changed:  {} lines, {} replacements",
+        format::count(summary.changed),
+        format::count(summary.replacements)
+    );
+    if summary.redacted > 0 {
+        changed.push_str(&format!(
+            ", {} values redacted ({} different)",
+            format::count(summary.redacted),
+            format::count(summary.distinct)
+        ));
+    }
+    writeln!(
+        out,
+        "{changed}, in {seconds:.2} s ({:.0} MB/s)",
+        summary.bytes_in as f64 / seconds.max(1e-9) / 1e6
+    )?;
+    match output {
+        Some(o) => writeln!(
+            out,
+            "wrote:    {} ({})",
+            o.display(),
+            format::bytes(summary.bytes_out)
+        )?,
+        None => writeln!(out, "wrote:    nothing (dry run)")?,
     }
     Ok(())
 }

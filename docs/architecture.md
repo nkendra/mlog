@@ -602,12 +602,28 @@ If it's built, the in-app assistant works like this:
 
 ## 10. Find and replace (M12)
 
-- **Preview first.** The total count and the first N replacements, shown side by side.
+`mlog_core::transform`; the user guide is `docs/replace.md`.
+
+- **Preview first.** A run without output counts every change and collects the first 200
+  (line, before, after), in file order, as they are found. The window marks the part of each
+  line that changed.
 - **Output.** A new file by default. In-place replacement is not allowed on followed files, needs
-  confirmation, and goes through a temporary file and an atomic rename.
-- **Execution.** A streaming, cancellable job using the search engine.
-- **Options.** `$1` capture groups, redaction presets, and column-scoped replacement in table
-  mode.
+  confirmation, and goes through `OUTPUT.partial` and an atomic rename that keeps the file's
+  permissions. A failed or cancelled run removes the partial file.
+- **Execution.** Parts of 8 MiB cut at line starts (or at record starts, from the table's
+  record scan, for a column) are transformed on several threads. A writer takes them in
+  order, holding at most a few per thread. In each part, one regex combining every pattern
+  (with `^` and `$` at line ends) finds the next line that can change. Other lines are copied
+  as they are, and only that line goes through the rules: per-line semantics at search speed.
+- **Rules.** Each rule is `regex::bytes`, applied to the whole line in turn, like
+  `sed 's/…/…/g'`. `$1` groups work in regex mode, and the replacement is literal in the
+  others.
+- **Redaction** uses the query layer's patterns (`redact::patterns`), in the same order and
+  with the same token test. Workers leave values in place as markers. The writer numbers them
+  as it writes, so pseudonyms follow file order and the output is reproducible. Their numbers
+  are kept by a 128-bit hash of kind and value.
+- **Columns.** The field is unquoted, changed, and quoted again if it was quoted or now needs
+  quotes. Other fields and the header are copied byte for byte.
 
 ## 11. Portability
 

@@ -368,6 +368,21 @@ The MCP tool `query_table` on the 2 GiB CSV: the first call (records) 0.8 s, a f
 export (`big_object_table_timing`), frames stay under 5 ms while a class is listed, filtered
 or sorted, and while jumping and scrolling through it.
 
+## M12 find and replace (2026-12-15)
+
+`mlog replace` (release build) on a generated 10 GiB log (97M lines), in the page cache.
+
+| Run | Time | Throughput |
+|---|---|---|
+| `Connection ([0-9]+) opened to ([a-z]+)-([0-9]+)` → `conn $1 -> $2#$3`, written (11.9M lines change) | 15.6 s | 690 MB/s |
+| the same, dry run (counting only) | 3.5 s | 3.1 GB/s |
+| `/usr/bin/sed -E` with the same expression | 56.0 s | 190 MB/s |
+| `--redact all`, dry run (27M values, 24M different) | 24.2 s | 440 MB/s |
+
+mlog's output and sed's are identical (`cmp`). Writing is limited by the disk and the final
+`fsync`. On the 5 GiB log, `--redact all` runs at 550 MB/s with a peak of 1.5 GB of memory
+for 12.6M different values (2.9 GB before the pseudonym map was keyed by hash).
+
 ## Reproducing
 
 ```sh

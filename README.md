@@ -97,6 +97,7 @@ mlog packs check DIR [FILE...]   # check a pack, and which files it detects
 mlog table data.csv 1000 20   # a CSV or TSV as a table: dialect, row count, rows 1000 to 1019
 mlog table data.csv --where 'status = DOWN' --sort value --desc   # filter and sort
 mlog table export.xml --class Cell --where 'maxPower > 40'         # an XML class as a table
+mlog replace app.log 'user=([a-z]+)' 'user=<$1>' --dry-run --show 5  # find and replace (or --redact ip)
 mlog plugins list             # the packs' plugins and tools, and whether each is trusted
 mlog plugins run FILE ANALYZER   # run a pack's analyzer; findings go to the findings panel
 mlog plugins test DIR [FILE...]  # for pack authors: every analyzer on sample files
@@ -114,6 +115,15 @@ newlines. The Filter box keeps the rows that pass a filter such as
 Text View goes back to the same line. For an indexed XML file, View > Object Table shows one
 class's objects the same way: their paths and attributes as columns, filtered and sorted
 over the whole class.
+
+## Find and replace
+
+File > Find and Replace… (Cmd+Option+F) changes text across a whole file, or redacts IP
+addresses, emails, MAC addresses and tokens as consistent pseudonyms. It works on one column
+of a table too. A preview shows how many lines change and the first changes. The result goes
+to a new file by default, through a `.partial` file, and changing the file itself needs a
+confirmation. A 10 GB log takes about 16 s, and the output matches `sed`. See
+[docs/replace.md](docs/replace.md).
 
 ## Claude
 

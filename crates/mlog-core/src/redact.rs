@@ -75,32 +75,38 @@ const IPV6: &str = r"\b(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}\b|\b(?:[0-9A-Fa-
 /// 32 or more hex or base64 characters with at least one digit and one letter.
 const TOKEN: &str = r"\b[A-Za-z0-9+/_-]{32,}={0,2}";
 
+/// The kinds `settings` turns on, as (pseudonym prefix, regex), in the order they apply:
+/// emails before tokens, MACs before IPv6. A `token` match counts only if
+/// [`looks_like_token`].
+pub(crate) fn patterns(settings: &RedactSettings) -> Vec<(&'static str, &str)> {
+    let mut out = Vec::new();
+    if settings.email {
+        out.push(("email", EMAIL));
+    }
+    if settings.mac {
+        out.push(("mac", MAC));
+    }
+    if settings.ip {
+        out.push(("ip", IPV4));
+        out.push(("ip", IPV6));
+    }
+    if settings.tokens {
+        out.push(("token", TOKEN));
+    }
+    for pattern in &settings.custom {
+        out.push(("custom", pattern.as_str()));
+    }
+    out
+}
+
 impl Redactor {
     /// A redactor for `settings`. A custom pattern that isn't a valid regex is an error.
     pub fn new(settings: &RedactSettings) -> Result<Redactor, String> {
         let mut kinds = Vec::new();
-        let mut add = |name: &'static str, pattern: &str| -> Result<(), String> {
+        for (name, pattern) in patterns(settings) {
             let regex =
                 Regex::new(pattern).map_err(|e| format!("Redaction pattern {pattern:?}: {e}"))?;
             kinds.push(Kind { name, regex });
-            Ok(())
-        };
-        // Order matters: emails before tokens, MACs before IPv6.
-        if settings.email {
-            add("email", EMAIL)?;
-        }
-        if settings.mac {
-            add("mac", MAC)?;
-        }
-        if settings.ip {
-            add("ip", IPV4)?;
-            add("ip", IPV6)?;
-        }
-        if settings.tokens {
-            add("token", TOKEN)?;
-        }
-        for pattern in &settings.custom {
-            add("custom", pattern)?;
         }
         Ok(Redactor {
             kinds,
@@ -127,7 +133,7 @@ impl Redactor {
                 .regex
                 .replace_all(&out, |caps: &regex::Captures| {
                     let value = &caps[0];
-                    if kind.name == "token" && !looks_like_token(value) {
+                    if kind.name == "token" && !looks_like_token(value.as_bytes()) {
                         return value.to_string();
                     }
                     names.pseudonym(kind.name, value)
@@ -172,8 +178,8 @@ impl Names {
 }
 
 /// A token has letters and digits mixed, so long words and long numbers aren't tokens.
-fn looks_like_token(s: &str) -> bool {
-    s.bytes().any(|b| b.is_ascii_digit()) && s.bytes().any(|b| b.is_ascii_alphabetic())
+pub(crate) fn looks_like_token(s: &[u8]) -> bool {
+    s.iter().any(u8::is_ascii_digit) && s.iter().any(u8::is_ascii_alphabetic)
 }
 
 #[cfg(test)]

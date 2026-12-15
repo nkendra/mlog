@@ -27,6 +27,7 @@ pub mod settings;
 pub mod source;
 pub mod table;
 pub mod table_query;
+pub mod transform;
 pub mod view;
 
 pub use document::{Document, DocumentOptions, FileEvent, Line, Notifier, Snapshot, Status};

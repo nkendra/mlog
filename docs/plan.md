@@ -23,7 +23,7 @@ and the internal packs repo happens alongside the milestone that needs it.
 | **M9 Records and tables** ★ | Done, pending review | L | CSV and flat XML record scanners. CSV/TSV table view with filters, sorting and a row detail pane. Object table view. | A multi-GB CSV filters by column. Every cell in a 20 GB export appears in one sortable table. **User tests with real data.** |
 | **M10 gzip v2 (optional)** | Deferred | M | Only if v1's disk use or open time hurts. Checkpoint index, random access, parallel search. | A 20 GB `.gz` opens without a full copy. A random line appears in under 50 ms. |
 | **M11 Decision: in-app assistant** | | M–L | If approved: Messages API client, agent loop, Ask panel, "Triage errors" button, cost display and caps, keychain auth. | Agreed at the gate. |
-| **M12 Find and replace** | | M | Transform engine. Replace dialog with preview. Redaction presets. Column-scoped replace. | Replacing across 10 GB writes a correct new file, checked against `sed`. |
+| **M12 Find and replace** | Done, pending review | M | Transform engine. Replace dialog with preview. Redaction presets. Column-scoped replace. | Replacing across 10 GB writes a correct new file, checked against `sed`. |
 
 ## Decision log
 
@@ -274,6 +274,17 @@ and its last query are kept, so later pages are instant. Plugins' `mo.table` now
 pages with the object table's parallel pass and keeps each class's object list: on the real
 export's NR cells, 4.6 s became 1.8 s. **Review:** open a CSV and the real export; try the
 filters, sorting, and the class picker.
+
+**2026-12-15, M12 ahead of M10 and M11.** M10 (gzip v2) is deferred until v1 hurts, and M11
+is a decision for the user, so M12 came next. File > Find and Replace and `mlog replace` use
+a new transform engine. It has per-line rules with `$1` groups, redaction presets numbered in
+file order, and one-column replacement in tables. A preview comes before any write, which goes
+to a new file or (confirmed, never while following) the file itself, through a `.partial`
+file. **Exit:** a 10 GB log replaced with groups in 15.6 s, byte-identical to `sed -E`'s
+output (56 s). Redacting every kind runs at about 550 MB/s, and its memory grows with the
+number of different values (about 40 bytes each). **Not done:** several rules at once in the
+GUI (the engine and CLI order them, the window has one), and replacements in an XML object
+table's attributes.
 
 ## Risks
 

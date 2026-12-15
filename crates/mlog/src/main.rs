@@ -16,6 +16,7 @@ mod log_view;
 mod object_table_ui;
 mod objects_ui;
 mod plugins_ui;
+mod replace_ui;
 mod search_ui;
 mod settings_ui;
 mod tab;

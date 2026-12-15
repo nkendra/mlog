@@ -36,9 +36,14 @@ const PART_BYTES: u64 = 16 << 20;
 /// [`split`](crate::table::split): a quote opens a field only at its start, and a trailing CR
 /// is not part of the last field.
 pub fn field_spans(record: &str, d: &Dialect, out: &mut Vec<Range<usize>>) {
+    field_spans_bytes(record.as_bytes(), d, out);
+}
+
+/// [`field_spans`] for a record that may not be UTF-8 (only ASCII delimiters and quotes are
+/// looked at).
+pub fn field_spans_bytes(record: &[u8], d: &Dialect, out: &mut Vec<Range<usize>>) {
     out.clear();
-    let len = record.strip_suffix('\r').map_or(record.len(), str::len);
-    let b = &record.as_bytes()[..len];
+    let b = record.strip_suffix(b"\r").unwrap_or(record);
     let mut i = 0;
     loop {
         let start = i;
@@ -663,13 +668,18 @@ pub fn column(names: &[String], name: &str) -> Result<usize, String> {
 // ---- Passes over the file -------------------------------------------------------------------
 
 /// A part of a pass: records, and the bytes they occupy.
-struct Part {
-    records: Range<u64>,
-    bytes: Range<u64>,
+pub(crate) struct Part {
+    pub(crate) records: Range<u64>,
+    pub(crate) bytes: Range<u64>,
 }
 
 /// Splits records `from..to` into parts of about [`PART_BYTES`].
-fn plan(snapshot: &Snapshot, records: &Records, from: u64, to: u64) -> io::Result<Vec<Part>> {
+pub(crate) fn plan(
+    snapshot: &Snapshot,
+    records: &Records,
+    from: u64,
+    to: u64,
+) -> io::Result<Vec<Part>> {
     let mut bounds = vec![from];
     let mut target = PART_BYTES;
     while target < records.bytes {

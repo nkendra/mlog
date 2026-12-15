@@ -24,6 +24,7 @@ use crate::log_view::{self, Decor, Highlight, RowSource, ViewStyle};
 use crate::object_table_ui;
 use crate::objects_ui::{self, BarAction};
 use crate::plugins_ui::{self, PluginsAction, PluginsView, Request};
+use crate::replace_ui::{self, ReplaceAction};
 use crate::search_ui;
 use crate::settings_ui::{self, Applied};
 use crate::tab::Tab;
@@ -35,6 +36,8 @@ const RELOAD: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::
 const GOTO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::L);
 const SEARCH: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
 const SETTINGS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
+const REPLACE: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::ALT), Key::F);
 const FIND_OBJECTS: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::F);
 /// How often remembered state is saved while running (it is also saved on exit).
@@ -312,9 +315,12 @@ impl MlogApp {
         if ui.input_mut(|i| i.consume_shortcut(&RELOAD)) {
             self.reload();
         }
-        // Before Cmd+F, which would otherwise take Cmd+Shift+F too.
+        // Before Cmd+F, which would otherwise take Cmd+Shift+F and Cmd+Option+F too.
         if ui.input_mut(|i| i.consume_shortcut(&FIND_OBJECTS)) {
             self.open_find_objects();
+        }
+        if ui.input_mut(|i| i.consume_shortcut(&REPLACE)) {
+            self.open_replace();
         }
         if ui.input_mut(|i| i.consume_shortcut(&SEARCH))
             && let Some(tab) = self.active_tab()
@@ -505,6 +511,18 @@ impl MlogApp {
             .clicked()
         {
             self.close_tab(self.active);
+        }
+        ui.separator();
+        if ui
+            .add_enabled(
+                has_tab,
+                egui::Button::new("Find and Replace…")
+                    .shortcut_text(ui.ctx().format_shortcut(&REPLACE)),
+            )
+            .on_hover_text("Replace text or redact values, into a new file")
+            .clicked()
+        {
+            self.open_replace();
         }
         ui.separator();
         if ui
@@ -1573,6 +1591,36 @@ impl MlogApp {
                 None => {}
             }
         }
+        let mut open_written = None;
+        if let Some(tab) = self.tabs.get_mut(self.active)
+            && tab.replace.open
+            && let Some(doc) = &tab.doc
+        {
+            let title = tab
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let table = tab.table.as_ref().and_then(|t| {
+                t.records()
+                    .map(|r| (t.dialect, r.clone(), t.names.as_slice()))
+            });
+            let target = replace_ui::Target {
+                path: &tab.path,
+                snapshot: doc.snapshot(),
+                indexing: doc.status().indexing,
+                following: tab.main.follow,
+                table,
+            };
+            if let Some(ReplaceAction::Open(path)) =
+                replace_ui::window(ctx, &title, &mut tab.replace, &target, &self.notifier)
+            {
+                open_written = Some(path);
+            }
+        }
+        if let Some(path) = open_written {
+            self.open(&path);
+        }
         if let Some(workspace) = self.plugin_workspace.clone() {
             let trust = self.store.trust();
             match self.plugins.show(ctx, &trust, &workspace, &self.notifier) {
@@ -1588,6 +1636,19 @@ impl MlogApp {
                 }
                 None => {}
             }
+        }
+    }
+
+    /// Opens Find and Replace for the current file, starting from its search.
+    fn open_replace(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            let query = mlog_core::search::Query {
+                pattern: tab.search.text.clone(),
+                mode: tab.search.mode,
+                ignore_case: tab.search.ignore_case,
+                invert: false,
+            };
+            tab.replace.show_for(&tab.path, &query);
         }
     }
 

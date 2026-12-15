@@ -63,7 +63,24 @@ pub fn settle(harness: &mut Harness<'_, MlogApp>) {
         if !busy {
             break;
         }
-        assert!(Instant::now() < deadline, "indexing never finished");
+        if Instant::now() >= deadline {
+            let tabs: Vec<String> = harness
+                .state()
+                .tabs()
+                .iter()
+                .map(|t| {
+                    format!(
+                        "{}: doc {:?}, gunzip {:?} ({:?} of {:?})",
+                        t.path.display(),
+                        t.doc.as_ref().map(|d| d.status().indexing),
+                        t.gunzip.as_ref().map(|g| g.state.clone()),
+                        t.gunzip.as_ref().map(|g| g.job.written()),
+                        t.gunzip.as_ref().map(|g| g.estimated_len),
+                    )
+                })
+                .collect();
+            panic!("indexing never finished: {tabs:?}");
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
     harness.run_steps(3);
@@ -1837,4 +1854,167 @@ fn big_object_table_timing() {
     }
     harness.run_steps(2);
     screenshot(&mut harness, "big-object-table");
+}
+
+/// Find and Replace: a preview, redaction, a new file that opens in a tab, and the file
+/// itself after confirming.
+#[test]
+fn find_and_replace() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = sample_log(dir.path(), "app.log", 200_000);
+    let text = std::fs::read_to_string(&log).unwrap();
+    let mut harness = harness(vec![log.clone()]);
+    settle(&mut harness);
+    let idle = |app: &MlogApp| !app.tabs()[0].replace.busy();
+
+    // Cmd+Option+F opens the window, with the output next to the file.
+    harness.key_press_modifiers(Modifiers::COMMAND | Modifiers::ALT, Key::F);
+    harness.run_steps(3);
+    let w = &harness.state().tabs()[0].replace;
+    assert!(w.open);
+    assert!(w.output.ends_with("app.replaced.log"), "{}", w.output);
+    {
+        let w = &mut harness.state_mut().tabs_mut()[0].replace;
+        w.find = r"Connection (\d+) opened".into();
+        w.replacement = "conn #$1 up".into();
+    }
+    harness.run_steps(2);
+    harness.get_by_label("Preview").click();
+    harness.run_steps(2);
+    step_until(&mut harness, "the preview", idle);
+    harness.run_steps(3);
+    // `Connection (\d+) opened` -> `conn #$1 up`, by hand.
+    let replace = |line: &str| -> String {
+        let mut out = String::new();
+        let mut rest = line;
+        while let Some(i) = rest.find("Connection ") {
+            let after = &rest[i + 11..];
+            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0 && after[digits..].starts_with(" opened") {
+                out.push_str(&rest[..i]);
+                out.push_str(&format!("conn #{} up", &after[..digits]));
+                rest = &after[digits + 7..];
+            } else {
+                out.push_str(&rest[..i + 11]);
+                rest = after;
+            }
+        }
+        out.push_str(rest);
+        out
+    };
+    let want: Vec<String> = text.split('\n').map(replace).collect();
+    let changed = text.split('\n').zip(&want).filter(|(a, b)| a != b).count();
+    let want = want.join("\n");
+    harness.get_by_label_contains(&format!("{} of ", format::count(changed as u64)));
+    assert!(
+        !dir.path().join("app.replaced.log").exists(),
+        "a preview writes nothing"
+    );
+
+    // Redact IP addresses as well.
+    harness.get_by_label("IP addresses").click();
+    harness.get_by_label("Preview").click();
+    harness.run_steps(2);
+    step_until(&mut harness, "the preview", idle);
+    harness.run_steps(3);
+    screenshot(&mut harness, "replace-preview");
+
+    // Write a new file, and open it.
+    harness.get_by_label("Write").click();
+    harness.run_steps(2);
+    step_until(&mut harness, "the write", idle);
+    harness.run_steps(2);
+    let written = std::fs::read_to_string(dir.path().join("app.replaced.log")).unwrap();
+    let redactor = mlog_core::redact::Redactor::new(&mlog_core::redact::RedactSettings {
+        ip: true,
+        ..mlog_core::redact::RedactSettings::none()
+    })
+    .unwrap();
+    let want_redacted: Vec<String> = want.split('\n').map(|l| redactor.redact(l)).collect();
+    assert!(
+        written == want_redacted.join("\n"),
+        "the written file differs"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        text,
+        "the original stays"
+    );
+    harness.get_by_label("Open").click();
+    harness.run_steps(3);
+    assert_eq!(harness.state().tabs().len(), 2);
+    assert!(harness.state().tabs()[1].path.ends_with("app.replaced.log"));
+
+    // Back on the first tab: change the file itself, after confirming.
+    harness.get_by_label("app.log").click();
+    harness.run_steps(2);
+    {
+        let w = &mut harness.state_mut().tabs_mut()[0].replace;
+        w.redact = mlog_core::redact::RedactSettings::none();
+        w.find = "INFO ".into();
+        w.mode = mlog_core::search::Mode::Fixed;
+        w.replacement = "info ".into();
+    }
+    harness.get_by_label("Change this file itself").click();
+    harness.run_steps(2);
+    harness.get_by_label("Replace…").click();
+    harness.run_steps(2);
+    harness.get_by_label_contains("This rewrites app.log");
+    harness.get_by_label("Replace in This File").click();
+    harness.run_steps(2);
+    step_until(&mut harness, "the replace", idle);
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        text.replace("INFO ", "info ")
+    );
+
+    // Not while following.
+    harness.state_mut().tabs_mut()[0].main.follow = true;
+    harness.run_steps(2);
+    assert!(!harness.state().tabs()[0].replace.in_place);
+}
+
+/// In a table, one column's fields change, quoted when the new text needs it.
+#[test]
+fn replace_in_one_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("hosts.csv");
+    let mut text = String::from("host,note\n");
+    for i in 0..300 {
+        text.push_str(&format!("h{i}-east,\"east side {i}\"\n"));
+    }
+    std::fs::write(&csv, &text).unwrap();
+    let mut harness = harness(vec![csv.clone()]);
+    settle(&mut harness);
+    step_until(&mut harness, "the records", |app| {
+        app.tabs()[0]
+            .table
+            .as_ref()
+            .is_some_and(|t| t.records().is_some() && !t.names.is_empty())
+    });
+    harness.key_press_modifiers(Modifiers::COMMAND | Modifiers::ALT, Key::F);
+    harness.run_steps(3);
+    assert!(
+        harness.state().tabs()[0].replace.open,
+        "the window opens over a table"
+    );
+    harness.get_by_label("Column");
+    {
+        let w = &mut harness.state_mut().tabs_mut()[0].replace;
+        w.find = "east".into();
+        w.replacement = "west, far".into();
+        w.column = Some(0);
+    }
+    harness.run_steps(2);
+    harness.get_by_label("Write").click();
+    harness.run_steps(2);
+    step_until(&mut harness, "the write", |app| {
+        !app.tabs()[0].replace.busy()
+    });
+    let written = std::fs::read_to_string(dir.path().join("hosts.replaced.csv")).unwrap();
+    let mut want = String::from("host,note\n");
+    for i in 0..300 {
+        want.push_str(&format!("\"h{i}-west, far\",\"east side {i}\"\n"));
+    }
+    assert_eq!(written, want);
 }

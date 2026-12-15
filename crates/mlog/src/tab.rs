@@ -18,6 +18,7 @@ use crate::format;
 use crate::log_view::{LogViewState, MAX_LAYOUT_BYTES, Row, RowSource};
 use crate::object_table_ui::ObjectTableView;
 use crate::objects_ui::ObjectsState;
+use crate::replace_ui::ReplaceWindow;
 use crate::search_ui::{FilteredRows, QuickFind, SearchState};
 
 /// How long a status message stays up.
@@ -42,6 +43,8 @@ pub struct Tab {
     pub table: Option<CsvTable>,
     /// One class of the file's objects shown as a table, in place of the text view.
     pub object_table: Option<ObjectTableView>,
+    /// The Find and Replace window for this file.
+    pub replace: ReplaceWindow,
     /// Whether the file's name and start were looked at for a table.
     table_checked: bool,
     /// The snapshot generation the views were set up for. A reload starts a new one.
@@ -116,6 +119,7 @@ impl Tab {
             findings: FindingsView::default(),
             table: None,
             object_table: None,
+            replace: ReplaceWindow::default(),
             table_checked: false,
             generation: 0,
             gunzip,
@@ -176,6 +180,7 @@ impl Tab {
         if let Some(t) = &mut self.object_table {
             t.update(&snapshot);
         }
+        self.replace.update();
         if let Some(objects) = &mut self.objects
             && let Some(doc) = &self.doc
         {
@@ -502,13 +507,29 @@ impl Tab {
                         self.notifier.clone(),
                     ) {
                         Ok(doc) => self.doc = Some(doc),
+                        // A quick job can finish, and rename the partial file, before this
+                        // frame sees it start: Finished opens the output then.
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                         Err(err) => gunzip.state = GunzipState::Failed(err.to_string()),
                     }
                 }
                 JobEvent::Finished(Ok(Outcome::Complete { .. })) => {
-                    if let Some(doc) = &self.doc {
-                        doc.set_path(&gunzip.job.output);
-                        doc.poll_now();
+                    match &self.doc {
+                        Some(doc) => {
+                            doc.set_path(&gunzip.job.output);
+                            doc.poll_now();
+                        }
+                        None => match Document::open(
+                            &gunzip.job.output,
+                            DocumentOptions::default(),
+                            self.notifier.clone(),
+                        ) {
+                            Ok(doc) => self.doc = Some(doc),
+                            Err(err) => {
+                                gunzip.state = GunzipState::Failed(err.to_string());
+                                continue;
+                            }
+                        },
                     }
                     let seconds = gunzip.started.elapsed().as_secs_f64();
                     gunzip.state = GunzipState::Done { seconds };
