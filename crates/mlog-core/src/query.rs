@@ -22,10 +22,14 @@ use crate::decode;
 use crate::document::{Document, DocumentOptions, Snapshot, Status};
 use crate::findings::{self, Finding, Kind, Severity};
 use crate::gzip;
+use crate::lineset::LineSet;
+use crate::object_table::{self, ObjectTable};
 use crate::objects::{self, Object, ObjectIndex, PathQuery, Progress, Rules};
 use crate::pack::{self, Pack, Packs, XmlRules};
 use crate::redact::{RedactSettings, Redactor};
 use crate::search::{MatchSet, Matcher, Mode, Query, Session};
+use crate::table::{self, ScanProgress};
+use crate::table_query::{self, CsvEngine, Engine, Filter, RowOrder, Rows, SortKey};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -88,10 +92,40 @@ struct OpenFile {
     xml_like: bool,
     objects: Mutex<Option<Arc<ObjectIndex>>>,
     class_counts: Mutex<Option<Arc<Vec<u64>>>>,
+    /// The objects of the classes asked for lately, by class number.
+    class_objects: Mutex<HashMap<u16, Arc<Vec<u32>>>>,
+    /// The table asked for last, and its last filter and sort.
+    table: Mutex<Option<TableState>>,
     /// The last checks run.
     checks: Mutex<Option<Arc<checks::Report>>>,
     /// Recent complete searches, newest last.
     searches: Mutex<Vec<(Query, MatchSet)>>,
+}
+
+/// A file's table, kept between pages.
+struct TableState {
+    /// The objects' class, for an XML file.
+    class: Option<u16>,
+    source: TableSource,
+    names: Vec<String>,
+    /// Every row, unfiltered and in file order.
+    all: Rows,
+    /// The last filter (as given) and sort, and the rows they gave.
+    last: Option<(String, Option<SortKey>, RowOrder)>,
+}
+
+enum TableSource {
+    Csv(Arc<CsvEngine>),
+    Objects(Arc<ObjectTable>),
+}
+
+impl TableSource {
+    fn engine(&self) -> &dyn Engine {
+        match self {
+            TableSource::Csv(e) => e.as_ref(),
+            TableSource::Objects(t) => t.as_ref(),
+        }
+    }
 }
 
 /// Where an open file's lines come from.
@@ -256,6 +290,22 @@ pub struct Table {
     pub next: Option<u32>,
     /// Objects of the class in the file.
     pub total: u64,
+}
+
+/// A page of a table: a CSV or TSV file's rows, or one class's objects.
+#[derive(Debug, Serialize)]
+pub struct TablePage {
+    /// `line` (where the row starts, from 1), then the columns asked for.
+    pub columns: Vec<String>,
+    /// Every column of the table, on the first page when only some were asked for.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    /// Rows in the table, and those that pass the filter.
+    pub total: u64,
+    pub matching: u64,
+    /// Pass as `offset` for the next page.
+    pub next_offset: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -495,6 +545,8 @@ impl Workspace {
             xml_like: looks_like_xml(&sample),
             objects: Mutex::default(),
             class_counts: Mutex::default(),
+            class_objects: Mutex::default(),
+            table: Mutex::default(),
             checks: Mutex::default(),
             searches: Mutex::default(),
         }
@@ -1234,134 +1286,295 @@ impl Workspace {
     ) -> Result<Table> {
         let f = self.file(path)?;
         let index = self.objects(&f)?;
-        let counts = self.class_counts(&f, &index)?;
         let number = index
             .class_number(class)
             .ok_or_else(|| format!("No class {class:?}; object_classes lists them"))?;
-        let total = counts.get(number as usize).copied().unwrap_or(0);
+        let objects = self.class_objects(&f, &index, number)?;
         let limit = limit.clamp(1, self.options.limits.max_items.max(1));
-        // The objects of the page: number, start, where their own XML ends, parent, and
-        // their own path component.
-        struct Pick {
-            index: u32,
-            start: u64,
-            own_end: u64,
-            parent: Option<u32>,
-            component: String,
-        }
-        let mut picked: Vec<Pick> = Vec::new();
-        let mut pending: Option<Pick> = None;
-        let mut more = false;
-        let from = after.map_or(0, |a| a + 1);
-        index
-            .scan_from(from, &AtomicBool::new(false), |o, id| {
-                if let Some(mut p) = pending.take() {
-                    if o.parent == Some(p.index) {
-                        p.own_end = o.start;
-                    }
-                    picked.push(p);
-                }
-                if o.class != number {
-                    return true;
-                }
-                if picked.len() >= limit {
-                    more = true;
-                    return false;
-                }
-                pending = Some(Pick {
-                    index: o.index,
-                    start: o.start,
-                    own_end: if o.end == 0 {
-                        o.start + 256 * 1024
-                    } else {
-                        o.end
-                    },
-                    parent: o.parent,
-                    component: index
-                        .rules
-                        .component(index.class_name(o), &String::from_utf8_lossy(id)),
-                });
-                true
-            })
-            .map_err(|e| e.to_string())?;
-        picked.extend(pending);
+        let first = after.map_or(0, |a| objects.partition_point(|&o| o <= a));
+        let end = (first + limit).min(objects.len());
         let snapshot = f.doc.snapshot();
         let names = AttributeNames::for_pack(f.pack.as_ref());
-        let mut rows = Vec::with_capacity(picked.len());
-        let mut region = Vec::new();
-        let mut region_start = 0u64;
-        // Siblings share their parent's path, and rows come in file order, so lines are
-        // counted on from the previous row within what was read.
-        let mut parent_path: Option<(u32, String)> = None;
-        let mut last_line: Option<(u64, u64)> = None;
-        let own_end = |p: &Pick| p.own_end.min(p.start + 256 * 1024).max(p.start);
-        for (k, p) in picked.iter().enumerate() {
-            let start = p.start;
-            let end = own_end(p);
-            // Read this object with the next ones that fit in 1 MiB, and nothing more: the
-            // objects of a class can be far apart in a big file.
-            if start < region_start || end > region_start + region.len() as u64 {
-                let mut region_end = end;
-                for q in &picked[k + 1..] {
-                    if own_end(q) - start > 1 << 20 {
-                        break;
+        let table = ObjectTable {
+            index: index.clone(),
+            snapshot: snapshot.clone(),
+            names: names.clone(),
+            class: number,
+            objects: objects.clone(),
+            columns: vec![object_table::PATH_COLUMN.into()],
+        };
+        let mut page = LineSet::new();
+        page.push_range(first as u64..end as u64);
+        // Read on several threads: objects of a class are often far apart.
+        let parts = table
+            .pass(
+                Some(&page),
+                &ScanProgress::default(),
+                &AtomicBool::new(false),
+                Vec::new,
+                |rows: &mut Vec<Vec<serde_json::Value>>, _, o, text, cells| {
+                    let mut row = vec![
+                        serde_json::Value::from(self.redact(&cells.cell(0))),
+                        serde_json::Value::from(self.line_of(&snapshot, o.start)),
+                    ];
+                    for value in names.object_values(text, attributes) {
+                        row.push(value.map_or(serde_json::Value::Null, |v| {
+                            serde_json::Value::from(self.redact(v.trim()))
+                        }));
                     }
-                    region_end = region_end.max(own_end(q));
-                }
-                region.resize((region_end - start) as usize, 0);
-                let n = snapshot
-                    .source
-                    .read_uncached(start, &mut region)
-                    .map_err(|e| e.to_string())?;
-                region.truncate(n);
-                region_start = start;
-                last_line = None;
-            }
-            let a = (start - region_start) as usize;
-            let b = ((end - region_start) as usize).clamp(a, region.len());
-            let line = match last_line {
-                Some((offset, line)) if offset >= region_start && offset <= start => {
-                    let from = (offset - region_start) as usize;
-                    line + memchr::memchr_iter(b'\n', &region[from..a]).count() as u64
-                }
-                _ => self.line_of(&snapshot, start),
-            };
-            last_line = Some((start, line));
-            let path = match p.parent {
-                None => p.component.clone(),
-                Some(parent) => {
-                    if parent_path.as_ref().is_none_or(|(n, _)| *n != parent) {
-                        let path = index.path(parent).map_err(|e| e.to_string())?;
-                        parent_path = Some((parent, path));
-                    }
-                    let (_, above) = parent_path.as_ref().unwrap();
-                    format!("{above}{}{}", index.rules.separator(), p.component)
-                }
-            };
-            let text = decode::decode_line(&region[a..b], snapshot.encoding());
-            let mut row = vec![
-                serde_json::Value::from(self.redact(&path)),
-                serde_json::Value::from(line),
-            ];
-            for value in names.object_values(&text, attributes) {
-                row.push(value.map_or(serde_json::Value::Null, |v| {
-                    serde_json::Value::from(self.redact(v.trim()))
-                }));
-            }
-            rows.push(row);
-        }
+                    rows.push(row);
+                },
+            )
+            .map_err(|e| e.to_string())?;
         let mut columns = vec!["path".to_string(), "line".to_string()];
         columns.extend(attributes.iter().cloned());
         Ok(Table {
             columns,
-            next: if more {
-                picked.last().map(|p| p.index)
-            } else {
-                None
-            },
-            total,
-            rows,
+            next: (end < objects.len()).then(|| objects[end - 1]),
+            total: objects.len() as u64,
+            rows: parts.into_iter().flatten().collect(),
         })
+    }
+
+    /// A page of a table, filtered and sorted: a CSV or TSV file's rows, or (with `class`) an
+    /// XML file's objects of that class, with their path and attributes as columns. The
+    /// table, and the last filter and sort, are kept, so paging is quick.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_table(
+        &self,
+        path: &str,
+        class: Option<&str>,
+        filter: &str,
+        sort: Option<&str>,
+        descending: bool,
+        columns: &[String],
+        offset: u64,
+        limit: usize,
+    ) -> Result<TablePage> {
+        let f = self.file(path)?;
+        if f.doc.status().indexing {
+            return Err("The file is still being indexed; try again in a little while".into());
+        }
+        let mut slot = f.table.lock().unwrap();
+        let class_number = match class {
+            Some(name) => {
+                let index = self.objects(&f)?;
+                Some(
+                    index
+                        .class_number(name)
+                        .ok_or_else(|| format!("No class {name:?}; object_classes lists them"))?,
+                )
+            }
+            None => None,
+        };
+        if slot.as_ref().is_none_or(|s| s.class != class_number) {
+            *slot = Some(self.open_table(&f, class_number)?);
+        }
+        let state = slot.as_mut().unwrap();
+
+        // The rows: the last ones again, or filtered and sorted afresh.
+        let filter = self.redactor.restore(filter.trim(), false);
+        let key = sort
+            .map(|name| {
+                table_query::column(&state.names, name).map(|column| SortKey { column, descending })
+            })
+            .transpose()?;
+        let reuse = state
+            .last
+            .as_ref()
+            .is_some_and(|(f, k, _)| *f == filter && *k == key);
+        if !reuse {
+            let (progress, cancel) = (ScanProgress::default(), AtomicBool::new(false));
+            let mut order = RowOrder::new(state.all.clone());
+            if !filter.is_empty() {
+                let parsed = Filter::parse(&filter, &state.names)?;
+                let set = state
+                    .source
+                    .engine()
+                    .filter(&parsed, &progress, &cancel)
+                    .map_err(|e| e.to_string())?;
+                order = RowOrder::new(Rows::Matching(Arc::new(set)));
+            }
+            if let Some(key) = key {
+                let sorted = state
+                    .source
+                    .engine()
+                    .sort(&order.rows, key, &progress, &cancel)
+                    .map_err(|e| e.to_string())?;
+                order.sorted = Some((key, Arc::new(sorted)));
+            }
+            state.last = Some((filter, key, order));
+        }
+        let order = &state.last.as_ref().unwrap().2;
+
+        // The columns.
+        let wanted: Vec<usize> = if columns.is_empty() {
+            (0..state.names.len()).collect()
+        } else {
+            columns
+                .iter()
+                .map(|c| table_query::column(&state.names, c))
+                .collect::<Result<_>>()?
+        };
+        let mut names = vec!["line".to_string()];
+        names.extend(wanted.iter().map(|&i| state.names[i].clone()));
+
+        // The page, up to the size limit.
+        let limits = &self.options.limits;
+        let end = offset
+            .saturating_add(limit.clamp(1, limits.max_items.max(1)) as u64)
+            .min(order.len());
+        let records: Vec<u64> = (offset..end).filter_map(|row| order.record(row)).collect();
+        let read: Vec<(u64, Vec<String>)> = match &state.source {
+            TableSource::Csv(e) => {
+                let mut rows = Vec::with_capacity(records.len());
+                for &r in &records {
+                    let row = table::read_rows(&e.snapshot, &e.records, &e.dialect, r, 1, 1 << 20)
+                        .map_err(|e| e.to_string())?;
+                    rows.extend(row.into_iter().map(|r| (r.line, r.fields)));
+                }
+                rows
+            }
+            TableSource::Objects(t) => t
+                .read(&records)
+                .map_err(|e| e.to_string())?
+                .0
+                .into_iter()
+                .map(|r| (r.line, r.cells))
+                .collect(),
+        };
+        let mut rows = Vec::with_capacity(read.len());
+        let mut bytes = 0;
+        for (line, cells) in read {
+            if bytes > limits.max_bytes && !rows.is_empty() {
+                break;
+            }
+            let mut row = vec![serde_json::Value::from(line + 1)];
+            for &i in &wanted {
+                let cell = cells.get(i).map_or("", String::as_str);
+                let cell = self.redact(&cut(cell, limits.max_line));
+                bytes += cell.len() + 4;
+                row.push(serde_json::Value::from(cell));
+            }
+            rows.push(row);
+        }
+        let shown = offset + rows.len() as u64;
+        Ok(TablePage {
+            columns: names,
+            other_columns: if columns.is_empty() || offset > 0 {
+                Vec::new()
+            } else {
+                state.names.clone()
+            },
+            rows,
+            total: state.all.len(),
+            matching: order.len(),
+            next_offset: (shown < order.len()).then_some(shown),
+        })
+    }
+
+    /// A file's table: its CSV or TSV records, or the objects of `class`.
+    fn open_table(&self, f: &OpenFile, class: Option<u16>) -> Result<TableState> {
+        let snapshot = f.doc.snapshot();
+        let (progress, cancel) = (ScanProgress::default(), AtomicBool::new(false));
+        if let Some(class) = class {
+            let index = self.objects(f)?;
+            let objects = self.class_objects(f, &index, class)?;
+            let names = AttributeNames::for_pack(f.pack.as_ref());
+            let columns = object_table::sample_columns(&index, &snapshot, &names, &objects, 400)
+                .map_err(|e| e.to_string())?;
+            let table = Arc::new(ObjectTable {
+                index,
+                snapshot,
+                names,
+                class,
+                objects,
+                columns,
+            });
+            return Ok(TableState {
+                class: Some(class),
+                names: table.columns.clone(),
+                all: table.rows(),
+                source: TableSource::Objects(table),
+                last: None,
+            });
+        }
+        if f.xml_like {
+            return Err(
+                "This is an XML file: name a class to see its objects as a table \
+                 (object_classes lists them)"
+                    .into(),
+            );
+        }
+        let mut sample = vec![0u8; 64 * 1024];
+        let n = snapshot
+            .source
+            .read_uncached(0, &mut sample)
+            .map_err(|e| e.to_string())?;
+        sample.truncate(n);
+        let dialect = table::sniff(&sample, table::delimiter_for_name(&f.path));
+        if table::column_count(&sample, &dialect) < 2 {
+            return Err(
+                "This file doesn't look like CSV or TSV: its first line has one field".into(),
+            );
+        }
+        let len = snapshot.index.read().unwrap().scanned_to();
+        let records = Arc::new(
+            table::scan(&snapshot.source, len, &dialect, &progress, &cancel)
+                .map_err(|e| e.to_string())?,
+        );
+        let first = table::read_rows(&snapshot, &records, &dialect, 0, 1, 1 << 20)
+            .map_err(|e| e.to_string())?
+            .pop()
+            .map(|r| r.fields)
+            .unwrap_or_default();
+        let names = if dialect.header {
+            first
+        } else {
+            (1..=first.len()).map(|i| i.to_string()).collect()
+        };
+        let skip = u64::from(dialect.header).min(records.len());
+        Ok(TableState {
+            class: None,
+            all: Rows::All {
+                first: skip,
+                end: records.len(),
+            },
+            names,
+            source: TableSource::Csv(Arc::new(CsvEngine {
+                snapshot,
+                records,
+                dialect,
+            })),
+            last: None,
+        })
+    }
+
+    /// The objects of `class`, kept for the next pages.
+    fn class_objects(
+        &self,
+        f: &OpenFile,
+        index: &ObjectIndex,
+        class: u16,
+    ) -> Result<Arc<Vec<u32>>> {
+        let mut slot = f.class_objects.lock().unwrap();
+        if let Some(list) = slot.get(&class) {
+            return Ok(list.clone());
+        }
+        let list = Arc::new(
+            object_table::class_objects(
+                index,
+                class,
+                &ScanProgress::default(),
+                &AtomicBool::new(false),
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        if slot.len() >= 8 {
+            slot.clear();
+        }
+        slot.insert(class, list.clone());
+        Ok(list)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2033,6 +2246,54 @@ mod tests {
         assert!(profile.constant.is_empty());
         assert!(ws.profile_class(p, "Nope", 10).is_err());
 
+        // A class's objects as rows, a page at a time, past the sites between them.
+        let attrs = ["power".to_string(), "missing".to_string()];
+        let mut rows = Vec::new();
+        let mut after = None;
+        loop {
+            let page = ws.object_table(p, "Cell", &attrs, after, 5).unwrap();
+            assert_eq!(page.columns, ["path", "line", "power", "missing"]);
+            assert_eq!(page.total, 12);
+            rows.extend(page.rows);
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(rows.len(), 12);
+        let lines: Vec<&str> = xml.lines().collect();
+        for (k, row) in rows.iter().enumerate() {
+            let (s, c) = (k / 4 + 1, k % 4 + 1);
+            assert_eq!(row[0], format!("root=r,Site=S{s},Cell=C{c}"));
+            let line = row[1].as_u64().unwrap() as usize;
+            assert_eq!(lines[line - 1].trim(), format!("<Cell id=\"C{c}\">"));
+            assert_eq!(row[2], if k == 11 { "99" } else { "20" });
+            assert!(row[3].is_null());
+        }
+        assert!(ws.object_table(p, "Nope", &attrs, None, 5).is_err());
+
+        // The same objects through query_table: filtered, sorted, a column picked.
+        let page = ws
+            .query_table(
+                p,
+                Some("Cell"),
+                "power > 20 or id = C2",
+                Some("power"),
+                true,
+                &["path".into(), "power".into()],
+                0,
+                2,
+            )
+            .unwrap();
+        assert_eq!(page.columns, ["line", "path", "power"]);
+        assert_eq!((page.total, page.matching), (12, 4));
+        assert_eq!(page.rows[0][1], "root=r,Site=S3,Cell=C4");
+        assert_eq!(page.rows[0][2], "99");
+        assert_eq!(page.rows[1][1], "root=r,Site=S1,Cell=C2");
+        assert_eq!(page.next_offset, Some(2));
+        assert!(page.other_columns.contains(&"peer".to_string()));
+        assert!(ws.query_table(p, None, "", None, false, &[], 0, 5).is_err());
+
         let finding = ws
             .add_finding(
                 p,
@@ -2065,5 +2326,95 @@ mod tests {
         let info = ws.file_info(p).unwrap();
         assert_eq!(info.objects, Some(16));
         assert!(info.xml);
+    }
+
+    #[test]
+    fn csv_tables_filter_sort_and_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.csv");
+        let mut csv = String::from("host,status,load,note\n");
+        for i in 0..30 {
+            let status = if i % 3 == 0 { "DOWN" } else { "UP" };
+            let note = if i == 7 {
+                "\"two\nlines, from 10.1.2.3\""
+            } else {
+                "ok"
+            };
+            csv.push_str(&format!("h{i:02},{status},{},{note}\n", (i * 7) % 30));
+        }
+        std::fs::write(&path, &csv).unwrap();
+        let ws = workspace(dir.path(), Packs::default());
+        let p = path.to_str().unwrap();
+
+        let page = ws.query_table(p, None, "", None, false, &[], 0, 3).unwrap();
+        assert_eq!(page.columns, ["line", "host", "status", "load", "note"]);
+        assert_eq!((page.total, page.matching), (30, 30));
+        assert_eq!(
+            serde_json::json!(page.rows[1]),
+            serde_json::json!([3, "h01", "UP", "7", "ok"])
+        );
+        assert_eq!(page.next_offset, Some(3));
+        assert!(page.other_columns.is_empty());
+
+        // Down hosts by load, highest first, a page at a time.
+        let mut loads = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = ws
+                .query_table(
+                    p,
+                    None,
+                    "status = DOWN",
+                    Some("load"),
+                    true,
+                    &["host".into(), "#3".into()],
+                    offset,
+                    4,
+                )
+                .unwrap();
+            assert_eq!(page.columns, ["line", "host", "load"]);
+            assert_eq!(page.matching, 10);
+            loads.extend(
+                page.rows
+                    .iter()
+                    .map(|r| r[2].as_str().unwrap().parse::<u32>().unwrap()),
+            );
+            match page.next_offset {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        let mut want: Vec<u32> = (0..30)
+            .filter(|i| i % 3 == 0)
+            .map(|i| (i * 7) % 30)
+            .collect();
+        want.sort_by(|a, b| b.cmp(a));
+        assert_eq!(loads, want);
+
+        // A field across two lines, read whole, its IP address redacted; the row's line is
+        // where it starts.
+        let page = ws
+            .query_table(p, None, "host = h07", None, false, &["note".into()], 0, 5)
+            .unwrap();
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0][0], 9);
+        let note = page.rows[0][1].as_str().unwrap();
+        assert!(
+            note.starts_with("two\nlines, from ") && !note.contains("10.1.2.3"),
+            "{note}"
+        );
+
+        let bad = ws
+            .query_table(p, None, "nope = 1", None, false, &[], 0, 5)
+            .unwrap_err();
+        assert!(bad.contains("nope"), "{bad}");
+        assert!(
+            ws.query_table(p, None, "", Some("nope"), false, &[], 0, 5)
+                .is_err()
+        );
+        assert!(
+            ws.query_table(p, None, "", None, false, &["nope".into()], 0, 5)
+                .is_err()
+        );
     }
 }

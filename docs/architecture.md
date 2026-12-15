@@ -539,6 +539,7 @@ Lines count from 1. Everything except findings and marks is read-only. Answers a
 | `error_summary` | Lines matching a pattern (default: error words), grouped by template (numbers, ids, addresses and quoted text replaced), with counts, first and last line and an example. Reads up to 100,000 matching lines spread over the file. |
 | `object_classes`, `find_objects`, `get_object`, `object_children`, `object_references` | XML objects: counts per class, path patterns, one object's XML, children, lines that refer to it. |
 | `profile_class` | For a sample of a class's objects (up to 2,000): per attribute, presence, distinct values, commonest values, numeric range. Varying attributes first; constant ones as name and value. |
+| `query_table` | A CSV or TSV file, or one class of an XML file's objects, as a table (the M9 engines): the table filter language, a sort, chosen columns, pages. Every row is checked, not a sample. The file's table and its last filter and sort are kept, so later pages are instant. |
 | `add_finding`, `add_mark`, `list_findings` | Annotation only: the findings store, which the GUI shows. |
 | `run_checks` | XML: the built-in and pack checks, counts per check with examples; the results are kept for later calls. |
 | `run_analyzer` | Runs one of the pack's analyzers (`file_info` lists them) if the user has trusted its plugin; returns the redacted summary and the number of findings, which `list_findings` returns. |

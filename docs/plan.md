@@ -266,8 +266,13 @@ tens of GB, a class of hundreds of thousands of objects lists in 0.6 s, filters 
 in 1.5 s and sorts in 0.9 s, and frames stay under 5 ms. On the generated 2 GiB inventory, the
 filter count matches an independent Python scan. The CSV and object tables now share the
 filter bar and job handling. **Not done:** the flat XML record scanner from the M9 summary
-(records that aren't objects), column statistics (P2), and Claude access to tables (a tool
-over the same engines would be small). **Review:** open a CSV and the real export; try the
+(records that aren't objects) and column statistics (P2).
+
+**2026-12-15, tables for Claude and plugins.** A new MCP tool, `query_table`, reads a CSV or
+TSV file or one class of objects with the same filters, sorting and pages. The file's table
+and its last query are kept, so later pages are instant. Plugins' `mo.table` now reads its
+pages with the object table's parallel pass and keeps each class's object list: on the real
+export's NR cells, 4.6 s became 1.8 s. **Review:** open a CSV and the real export; try the
 filters, sorting, and the class picker.
 
 ## Risks

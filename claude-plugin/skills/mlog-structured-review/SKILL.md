@@ -27,8 +27,11 @@ objects, so work from profiles and counts, not by reading objects one at a time.
    attributes that differ; `constant` lists the rest with their one value.
 5. Look for outliers: a value used by a handful of objects when nearly all use another, an
    attribute some objects lack, numbers outside the usual range. A sample can miss rare
-   values; confirm with **`search`** (for example `<power>99</power>`, mode `fixed`) to get the
-   exact count and the lines.
+   values; confirm with **`query_table`**, which checks every object of the class: `class`,
+   a `filter` such as `power = 99`, `power > 46 or power = ""` or `state != UNLOCKED`, and the
+   `columns` you want. It gives the exact count (`matching`) and the rows with their paths and
+   lines; `sort` ranks them. (`search` finds text in any line, such as
+   `<power>99</power>` with mode `fixed`.)
 6. For each suspect line, **`get_object`** on the object it belongs to (search results give
    lines; `find_objects` and `object_children` give paths). Compare it with a typical peer.
 7. References: **`object_references`** lists lines that refer to an object. A reference that

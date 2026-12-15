@@ -142,8 +142,8 @@ fn field_counts(sample: &[u8], d: &Dialect, max: usize) -> Vec<usize> {
     counts
 }
 
-/// The columns of the first record.
-fn column_count(sample: &[u8], d: &Dialect) -> usize {
+/// Fields in the first complete record of `sample`.
+pub fn column_count(sample: &[u8], d: &Dialect) -> usize {
     let mut fields = Vec::new();
     match sample_records(sample, d).next() {
         Some(r) => {

@@ -359,7 +359,12 @@ pack.
 | | | sort by an attribute | 0.9 s |
 | same export, a class with tens of thousands of objects | | filter, then sort | 0.6 s, 0.4 s |
 
-The generated filter's count matches a separate Python scan of the XML. In the GUI on the real
+The generated filter's count matches a separate Python scan of the XML.
+
+Plugins' `mo.table`, reading every object of a class with tens of thousands of objects in the
+real export (pages of 10,000, to a Python plugin): 4.6 s before, 1.8 s with the parallel pass.
+The MCP tool `query_table` on the 2 GiB CSV: the first call (records) 0.8 s, a filter and sort
+1.0 s, the next page 0.00 s. In the GUI on the real
 export (`big_object_table_timing`), frames stay under 5 ms while a class is listed, filtered
 or sorted, and while jumping and scrolling through it.
 

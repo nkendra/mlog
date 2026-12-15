@@ -199,8 +199,9 @@ impl ObjectTable {
     }
 
     /// Reads the objects at `positions` (all when `None`) on several threads, calling
-    /// `visit(state, position, own XML, cells)` for each. States are returned in order.
-    fn pass<S, F, G>(
+    /// `visit(state, position, object, own XML, cells)` for each. Each thread's state covers
+    /// a run of positions; states are returned in position order.
+    pub fn pass<S, F, G>(
         &self,
         only: Option<&LineSet>,
         progress: &ScanProgress,
@@ -211,10 +212,12 @@ impl ObjectTable {
     where
         S: Send,
         F: Fn() -> S + Sync,
-        G: Fn(&mut S, u64, &str, &mut dyn Cells) + Sync,
+        G: Fn(&mut S, u64, &Object, &str, &mut dyn Cells) + Sync,
     {
         let n = self.objects.len() as u64;
-        let chunk = (n / (threads() as u64 * 16)).clamp(1024, 65_536);
+        // Sized by the objects wanted, so a few thousand of a big class still use every thread.
+        let wanted = only.map_or(n, LineSet::len);
+        let chunk = (wanted / (threads() as u64 * 16)).clamp(512, 65_536);
         let chunks: Vec<(u64, u64)> = (0..n.div_ceil(chunk))
             .map(|i| (i * chunk, ((i + 1) * chunk).min(n)))
             .filter(|&(a, b)| only.is_none_or(|set| set.rank(a) < set.rank(b)))
@@ -263,7 +266,7 @@ impl ObjectTable {
         only: Option<&LineSet>,
         cancel: &AtomicBool,
         state: &mut S,
-        visit: &(dyn Fn(&mut S, u64, &str, &mut dyn Cells) + Sync),
+        visit: &Visit<'_, S>,
     ) -> io::Result<()> {
         // Where each wanted object's own XML is.
         let mut picks: Vec<(u64, Object, u64)> = Vec::new();
@@ -309,11 +312,14 @@ impl ObjectTable {
                 path: None,
                 parent_path: &mut parent_path,
             };
-            visit(state, position, &text, &mut cells);
+            visit(state, position, &o, &text, &mut cells);
         }
         Ok(())
     }
 }
+
+/// What `pass` calls for each object: state, position, object, own XML, cells.
+type Visit<'a, S> = dyn Fn(&mut S, u64, &Object, &str, &mut dyn Cells) + Sync + 'a;
 
 /// An object's path, reusing its parent's from the last call when they share a parent.
 fn path_of(
@@ -374,7 +380,7 @@ impl Engine for ObjectTable {
             progress,
             cancel,
             LineSet::new,
-            |set, position, text, cells| {
+            |set, position, _, text, cells| {
                 if filter.matches_cells(text, cells) {
                     set.push(position);
                 }
@@ -408,7 +414,7 @@ impl Engine for ObjectTable {
             progress,
             cancel,
             KeyBuilder::default,
-            |keys, _, _, cells| keys.push(&cells.cell(key.column)),
+            |keys, _, _, _, cells| keys.push(&cells.cell(key.column)),
         )?;
         let mut keys = KeyBuilder::default();
         for part in parts {

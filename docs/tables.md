@@ -112,6 +112,13 @@ class with its count, and has a search box).
 A filter or sort reads every object of the class, on several threads: about a second for a
 million objects in the page cache.
 
+## For Claude
+
+With Claude enabled (`mlog setup claude`), the MCP tool `query_table` reads the same tables:
+a CSV or TSV file, or with `class` an XML file's objects, with a filter in this language, a
+sort, the columns wanted, and pages. Values are redacted as in the other tools. The table and
+its last filter and sort are kept for the session, so later pages come at once.
+
 ## From the command line
 
 ```sh

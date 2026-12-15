@@ -208,6 +208,33 @@ pub struct FindObjectsArgs {
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct TableArgs {
+    pub path: String,
+    /// For an XML file: the class whose objects are the rows, as object_classes lists them.
+    /// Leave out for a CSV or TSV file.
+    #[serde(default)]
+    pub class: Option<String>,
+    /// Which rows: conditions such as `status = DOWN`, `value > 9.5`, `name contains east`,
+    /// `id ~ ^A[0-9]+$` (regex), `x != ""`, joined with and, or, not and parentheses. Numbers
+    /// compare as numbers. Text on its own is a regex over the whole row (or, for objects,
+    /// over the object's own XML). Columns by name or `#N` (from 1).
+    #[serde(default)]
+    pub filter: String,
+    /// A column to sort by.
+    #[serde(default)]
+    pub sort: Option<String>,
+    #[serde(default)]
+    pub descending: bool,
+    /// The columns to return; all when empty.
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default = "default_limit_usize")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct ObjectArgs {
     pub path: String,
     /// The object's path, such as `Region=R1,Site=S1` (the end of a path is enough if it's
@@ -560,6 +587,31 @@ impl MlogServer {
         let args = serde_json::to_value(&a).unwrap_or_default();
         self.run("profile_class", &args, move |ws| {
             ws.profile_class(&a.path, &a.class, a.sample)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Rows of a table, filtered and sorted: a CSV or TSV file, or with class \
+        an XML file's objects of one class (columns: path, then its attributes). Returns the \
+        columns, total rows, how many pass the filter, a page of rows (each starting with its \
+        line) and next_offset. A new filter or sort reads the whole table, about a second per \
+        GB or per million objects; more pages of the same query are quick. Use it to count, \
+        rank and pick out rows by their values, then read_lines or get_object for detail."
+    )]
+    async fn query_table(&self, Parameters(a): Parameters<TableArgs>) -> Result<String, String> {
+        let args = serde_json::to_value(&a).unwrap_or_default();
+        self.run("query_table", &args, move |ws| {
+            ws.query_table(
+                &a.path,
+                a.class.as_deref(),
+                &a.filter,
+                a.sort.as_deref(),
+                a.descending,
+                &a.columns,
+                a.offset,
+                a.limit,
+            )
         })
         .await
     }
