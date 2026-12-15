@@ -326,6 +326,12 @@ shell, and `mlog plugins list` and `trust` include decoders. The example pack
 `testdata/packs/example-frames` decodes a made-up binary format. On 2 million records the
 pipe adds nothing to the decoder's 6 s, and the output is byte-identical to the script's.
 
+**2026-12-15, app icon.** `scripts/make-icon.py` draws `assets/icon.png` (1024 px) and
+`assets/icon-256.png` in pure Python: a dark rounded square with log lines, one highlighted,
+and the overview bar with its marks. `scripts/macos-app.sh` makes `mlog.icns` from it with
+`sips` and `iconutil`, and the window uses the 256 px one (the Dock's icon under `cargo run`,
+the taskbar's on other systems). "Open With" from Finder is still to do.
+
 ## Risks
 
 | Risk | Mitigation |

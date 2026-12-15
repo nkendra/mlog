@@ -61,12 +61,20 @@ fn main() -> ExitCode {
 }
 
 fn run_gui(files: Vec<PathBuf>) -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("mlog")
+        .with_inner_size([1100.0, 750.0])
+        .with_min_inner_size([400.0, 300.0])
+        .with_drag_and_drop(true);
+    // The window's icon (the dock's when run outside mlog.app, the taskbar's elsewhere);
+    // drawn by scripts/make-icon.py.
+    if let Ok(icon) =
+        eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon-256.png"))
+    {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("mlog")
-            .with_inner_size([1100.0, 750.0])
-            .with_min_inner_size([400.0, 300.0])
-            .with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

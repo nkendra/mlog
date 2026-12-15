@@ -57,8 +57,8 @@ cargo run -p mlog
 cargo test --workspace
 ```
 
-On macOS, `scripts/macos-app.sh --install` builds `mlog.app` and copies it to
-`~/Applications`.
+On macOS, `scripts/macos-app.sh --install` builds `mlog.app`, with its icon, and copies it to
+`~/Applications`. `scripts/make-icon.py` draws the icon (`assets/icon.png`).
 
 Open files with `mlog FILE...`, File > Open (Cmd+O), File > Open Recent, or by dropping them on
 the window. Started with no files, mlog reopens the ones open last time, where you left them.
