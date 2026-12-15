@@ -106,6 +106,8 @@ pub struct TableResponse {
     pub sort: Option<Option<SortKey>>,
     /// Keep (or exclude) the rows with this value in this column.
     pub filter_value: Option<FilterValue>,
+    /// Show this column's statistics.
+    pub stats: Option<usize>,
 }
 
 /// "Filter to" or "Exclude" a value, from a column's menu.
@@ -634,6 +636,10 @@ fn column_menu(
                 egui::Button::new("Filter to the Current Row's Value"),
             );
         }
+    }
+    if ui.button("Column Statistics…").clicked() {
+        out.stats = Some(index);
+        ui.close();
     }
     ui.separator();
     let visible = view.columns.iter().filter(|c| c.visible).count();

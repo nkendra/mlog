@@ -1597,6 +1597,82 @@ fn csv_tables_filter_and_sort() {
     assert!(table.sort_key().is_some());
 }
 
+/// Column statistics: from a header's menu, over the rows shown; clicking a common value
+/// filters to it, and the statistics follow the filter.
+#[test]
+fn table_column_statistics() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = sample_csv(dir.path(), "readings.csv", 300_000);
+    let mut harness = harness(vec![csv.clone()]);
+    settle(&mut harness);
+    let ready = |app: &MlogApp| {
+        app.tabs()[0].table.as_ref().is_some_and(|t| {
+            t.records().is_some()
+                && !t.names.is_empty()
+                && t.busy().is_none()
+                && t.query.stats.as_ref().is_none_or(|s| !s.busy())
+        })
+    };
+    step_until(&mut harness, "the records", ready);
+    let rows: Vec<mlog_core::table::Row> = {
+        let tab = &harness.state().tabs()[0];
+        let table = tab.table.as_ref().unwrap();
+        let snapshot = tab.doc.as_ref().unwrap().snapshot();
+        let records = table.records().unwrap();
+        mlog_core::table::read_rows(
+            &snapshot,
+            records,
+            &table.dialect,
+            1,
+            records.len(),
+            1 << 20,
+        )
+        .unwrap()
+    };
+    let status = 4;
+    let mut counts: std::collections::HashMap<&str, u64> = Default::default();
+    for r in &rows {
+        *counts.entry(r.fields[status].as_str()).or_default() += 1;
+    }
+    let mut want: Vec<(String, u64)> = counts.iter().map(|(v, n)| (v.to_string(), *n)).collect();
+    want.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+
+    // The header's menu opens the window.
+    harness.get_by_label("status").click_secondary();
+    harness.run_steps(2);
+    harness.get_by_label("Column Statistics…").click();
+    harness.run_steps(2);
+    step_until(&mut harness, "the statistics", ready);
+    let stats = harness.state().tabs()[0]
+        .table
+        .as_ref()
+        .unwrap()
+        .query
+        .stats
+        .as_ref()
+        .unwrap();
+    assert_eq!(stats.column, status);
+    let result = stats.result.as_ref().unwrap();
+    assert_eq!(result.rows, rows.len() as u64);
+    assert_eq!(result.distinct, want.len() as u64);
+    assert_eq!(result.top, want);
+    harness.get_by_label("Different values");
+    screenshot(&mut harness, "table-stats");
+
+    // Clicking a value filters to it; the statistics are counted again over those rows.
+    let (value, n) = want[1].clone();
+    harness.get_by_label(&value).click();
+    harness.run_steps(2);
+    step_until(&mut harness, "the filter and statistics", ready);
+    let table = harness.state().tabs()[0].table.as_ref().unwrap();
+    assert_eq!(table.query.filter_text, format!("status = {value}"));
+    assert_eq!(table.row_count(), n);
+    let result = table.query.stats.as_ref().unwrap().result.as_ref().unwrap();
+    assert_eq!(result.rows, n);
+    assert_eq!(result.top, vec![(value.clone(), n)]);
+    harness.get_by_label_contains("rows that pass the filter");
+}
+
 /// An XML file's objects as a table: the class at the cursor, filters and sorting over its
 /// objects, the cursor kept in step with the text view, and another class picked.
 #[test]

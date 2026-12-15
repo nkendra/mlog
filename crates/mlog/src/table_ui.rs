@@ -1,5 +1,5 @@
-//! What CSV and object tables share: filters and sorting in the background
-//! (`mlog_core::table_query`), the filter bar, and the row detail pane.
+//! What CSV and object tables share: filters, sorting and column statistics in the background
+//! (`mlog_core::table_query`), the filter bar, the statistics window, and the row detail pane.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText, Ui};
+use mlog_core::column_stats::ColumnStats;
 use mlog_core::document::Notifier;
 use mlog_core::lineset::LineSet;
 use mlog_core::table::ScanProgress;
@@ -67,6 +68,27 @@ impl<T> Drop for Job<T> {
     }
 }
 
+/// Most common values the statistics window lists.
+const STATS_TOP: usize = 50;
+
+/// The statistics window's column, and its statistics over the rows shown.
+pub struct Stats {
+    pub column: usize,
+    job: Option<Job<ColumnStats>>,
+    pub result: Option<ColumnStats>,
+    pub error: Option<String>,
+    /// The rows counted, and whether a filter chose them.
+    rows: u64,
+    filtered: bool,
+}
+
+impl Stats {
+    #[cfg(test)]
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+}
+
 /// A table's filter and order, and the work that applies them.
 pub struct TableQuery {
     notifier: Notifier,
@@ -87,6 +109,8 @@ pub struct TableQuery {
     order: RowOrder,
     /// How long the last filter or sort took.
     pub last_took: Option<Duration>,
+    /// The statistics window, when open. Its statistics follow the rows shown.
+    pub stats: Option<Stats>,
 }
 
 impl TableQuery {
@@ -104,6 +128,7 @@ impl TableQuery {
             sort_error: None,
             order: RowOrder::default(),
             last_took: None,
+            stats: None,
         }
     }
 
@@ -158,6 +183,10 @@ impl TableQuery {
         self.order = RowOrder::default();
         self.filter_job = None;
         self.sort_job = None;
+        if let Some(st) = &mut self.stats {
+            st.job = None;
+            st.result = None;
+        }
         if !keep_sort {
             self.sort = None;
         }
@@ -202,6 +231,16 @@ impl TableQuery {
                 }
             }
         }
+        if let Some(st) = &mut self.stats
+            && let Some(result) = st.job.as_ref().and_then(Job::take)
+        {
+            st.job = None;
+            match result {
+                Ok(stats) => st.result = Some(stats),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => st.error = Some(e.to_string()),
+            }
+        }
         view.sort = self.sort;
         changed
     }
@@ -209,7 +248,15 @@ impl TableQuery {
     /// Shows `order`, keeping the cursor on its row when it's still shown.
     fn set_order(&mut self, order: RowOrder, view: &mut TableView) -> bool {
         let record = view.cursor.and_then(|c| self.order.record(c));
+        let same_rows = match (&self.order.rows, &order.rows) {
+            (Rows::All { first: a, end: b }, Rows::All { first: c, end: d }) => (a, b) == (c, d),
+            (Rows::Matching(a), Rows::Matching(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
         self.order = order;
+        if !same_rows {
+            self.start_stats();
+        }
         view.cursor = record.and_then(|r| self.order.row_of(r));
         match view.cursor {
             Some(row) => view.viewport.center_on(row),
@@ -318,6 +365,37 @@ impl TableQuery {
             engine.sort(&rows, key, progress, cancel)
         });
         self.sort_job = Some((job, key));
+    }
+
+    /// Opens the statistics window on `column`, or moves it there.
+    pub fn show_stats(&mut self, column: usize) {
+        self.stats = Some(Stats {
+            column,
+            job: None,
+            result: None,
+            error: None,
+            rows: 0,
+            filtered: false,
+        });
+        self.start_stats();
+    }
+
+    /// Counts the statistics window's column over the rows shown.
+    fn start_stats(&mut self) {
+        let Some(st) = &mut self.stats else { return };
+        let Some(engine) = self.engine.clone() else {
+            st.job = None;
+            return;
+        };
+        let rows = self.order.rows.clone();
+        let column = st.column;
+        st.rows = rows.len();
+        st.filtered = self.filter.is_some();
+        st.error = None;
+        st.job = Some(Job::start(&self.notifier, move |progress, cancel| {
+            let mut stats = engine.stats(&rows, &[column], STATS_TOP, progress, cancel)?;
+            Ok(stats.pop().unwrap_or_default())
+        }));
     }
 
     pub fn order(&self) -> &RowOrder {
@@ -464,6 +542,268 @@ pub fn filter_bar(
         });
     });
     changed
+}
+
+/// What the statistics window asks for.
+enum StatsAction {
+    Close,
+    Stop,
+    Column(usize),
+    Filter(String, bool),
+}
+
+/// The statistics window, when open: one column's counts over the rows shown, and its most
+/// common values, which filter the table when clicked. Returns whether the rows shown changed.
+pub fn stats_window(
+    ctx: &egui::Context,
+    q: &mut TableQuery,
+    view: &mut TableView,
+    names: &[String],
+) -> bool {
+    let Some(st) = &q.stats else { return false };
+    let mut action = None;
+    let mut open = true;
+    let name = names
+        .get(st.column)
+        .cloned()
+        .unwrap_or_else(|| (st.column + 1).to_string());
+    egui::Window::new("Column Statistics")
+        .id(egui::Id::unique("column-stats"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(420.0)
+        .pivot(egui::Align2::RIGHT_TOP)
+        .default_pos(ctx.content_rect().right_top() + egui::vec2(-24.0, 96.0))
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Column");
+                egui::ComboBox::from_id_salt("stats-column")
+                    .selected_text(&name)
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        for (i, n) in names.iter().enumerate() {
+                            if ui.selectable_label(i == st.column, n).clicked() {
+                                action = Some(StatsAction::Column(i));
+                            }
+                        }
+                    });
+            });
+            let scope = if st.filtered {
+                format!(
+                    "Over the {} rows that pass the filter",
+                    format::count(st.rows)
+                )
+            } else {
+                format!("Over all {} rows", format::count(st.rows))
+            };
+            ui.label(RichText::new(scope).weak().small());
+            if let Some(job) = &st.job {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::ProgressBar::new(job.fraction())
+                            .desired_width(220.0)
+                            .text("Counting"),
+                    );
+                    if ui.button("Stop").clicked() {
+                        action = Some(StatsAction::Stop);
+                    }
+                });
+            }
+            if let Some(e) = &st.error {
+                ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
+            }
+            let Some(s) = &st.result else { return };
+            ui.separator();
+            stats_grid(ui, s);
+            ui.separator();
+            ui.strong("Most common");
+            if s.top.is_empty() {
+                ui.label(RichText::new("Every value is empty").weak());
+                return;
+            }
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let value_width = (ui.available_width() - 190.0).max(100.0);
+                    egui::Grid::new("stats-top")
+                        .num_columns(3)
+                        .striped(true)
+                        .spacing([10.0, 3.0])
+                        .show(ui, |ui| {
+                            for (value, n) in &s.top {
+                                if let Some(a) = top_row(ui, value, *n, s.rows, value_width) {
+                                    action = Some(a);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+            if !s.exact {
+                ui.label(
+                    RichText::new(
+                        "Too many different values to count exactly: counts may be low, and \
+                         the number of different values is an estimate.",
+                    )
+                    .weak()
+                    .small(),
+                );
+            }
+            ui.label(
+                RichText::new("Click a value to show only its rows; right-click to exclude it.")
+                    .weak()
+                    .small(),
+            );
+        });
+    if !open {
+        action = Some(StatsAction::Close);
+    }
+    match action {
+        Some(StatsAction::Close) => q.stats = None,
+        Some(StatsAction::Stop) => {
+            if let Some(st) = &mut q.stats {
+                st.job = None;
+            }
+        }
+        Some(StatsAction::Column(column)) => q.show_stats(column),
+        Some(StatsAction::Filter(value, exclude)) => {
+            let column = q.stats.as_ref().map_or(0, |st| st.column);
+            return q.filter_to(
+                names,
+                FilterValue {
+                    column,
+                    value,
+                    exclude,
+                },
+                view,
+            );
+        }
+        None => {}
+    }
+    false
+}
+
+/// Counts, numbers and text bounds.
+fn stats_grid(ui: &mut Ui, s: &ColumnStats) {
+    egui::Grid::new("stats-grid")
+        .num_columns(2)
+        .spacing([16.0, 3.0])
+        .show(ui, |ui| {
+            let row = |ui: &mut Ui, label: &str, value: String| {
+                ui.label(RichText::new(label).weak());
+                ui.add(egui::Label::new(RichText::new(value).monospace()).truncate());
+                ui.end_row();
+            };
+            let distinct = if s.exact {
+                format::count(s.distinct)
+            } else {
+                format!("about {}", format::count(s.distinct))
+            };
+            row(ui, "Different values", distinct);
+            row(
+                ui,
+                "Empty",
+                if s.empty == 0 {
+                    "none".into()
+                } else {
+                    format!(
+                        "{} ({})",
+                        format::count(s.empty),
+                        format::share(s.empty, s.rows)
+                    )
+                },
+            );
+            if s.numeric() {
+                row(ui, "Numbers", "all".into());
+            } else if s.numbers > 0 {
+                row(
+                    ui,
+                    "Numbers",
+                    format!(
+                        "{} ({})",
+                        format::count(s.numbers),
+                        format::share(s.numbers, s.rows)
+                    ),
+                );
+            }
+            if let (Some(min), Some(max), Some(mean)) = (s.min_number, s.max_number, s.mean) {
+                row(ui, "Minimum", format::number(min));
+                row(ui, "Maximum", format::number(max));
+                row(ui, "Mean", format::number(mean));
+            }
+            if !s.numeric()
+                && let (Some(first), Some(last)) = (&s.min_text, &s.max_text)
+            {
+                row(ui, "First in order", one_line(first));
+                row(ui, "Last in order", one_line(last));
+            }
+        });
+}
+
+/// One common value: the value (click to filter), its count, and its share as a bar.
+fn top_row(ui: &mut Ui, value: &str, n: u64, rows: u64, width: f32) -> Option<StatsAction> {
+    let mut action = None;
+    let height = ui.spacing().interact_size.y;
+    let label = ui
+        .allocate_ui_with_layout(
+            egui::vec2(width, height),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(width);
+                ui.add(
+                    egui::Label::new(RichText::new(one_line(value)).monospace())
+                        .sense(egui::Sense::click())
+                        .truncate(),
+                )
+            },
+        )
+        .inner
+        .on_hover_text(format!(
+            "{value}\n\nClick to show only rows with this value"
+        ));
+    if label.clicked() {
+        action = Some(StatsAction::Filter(value.to_string(), false));
+    }
+    label.context_menu(|ui| {
+        if ui.button("Filter to This Value").clicked() {
+            action = Some(StatsAction::Filter(value.to_string(), false));
+        }
+        if ui.button("Exclude This Value").clicked() {
+            action = Some(StatsAction::Filter(value.to_string(), true));
+        }
+        if ui.button("Copy").clicked() {
+            ui.ctx().copy_text(value.to_string());
+        }
+    });
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.label(RichText::new(format::count(n)).monospace());
+    });
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(60.0, 8.0), egui::Sense::hover());
+        let share = if rows == 0 {
+            0.0
+        } else {
+            n as f32 / rows as f32
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, 2.0, ui.visuals().faint_bg_color);
+        let mut filled = rect;
+        filled.set_width((rect.width() * share).max(1.0));
+        painter.rect_filled(filled, 2.0, ui.visuals().selection.bg_fill);
+        ui.label(RichText::new(format::share(n, rows)).small().weak());
+    });
+    action
+}
+
+/// `text` on one line, cut to 80 characters.
+fn one_line(text: &str) -> String {
+    let one = text.replace('\n', "⏎");
+    if one.chars().count() > 80 {
+        format!("{}…", one.chars().take(79).collect::<String>())
+    } else {
+        one
+    }
 }
 
 /// The Columns menu: show and hide columns.

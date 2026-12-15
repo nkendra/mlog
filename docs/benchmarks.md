@@ -368,6 +368,23 @@ The MCP tool `query_table` on the 2 GiB CSV: the first call (records) 0.8 s, a f
 export (`big_object_table_timing`), frames stay under 5 ms while a class is listed, filtered
 or sorted, and while jumping and scrolling through it.
 
+## Column statistics (2026-12-15)
+
+`mlog table FILE --stats` (release build), files in the page cache.
+
+| File | Rows | Columns | Time |
+|---|---|---|---|
+| generated 2 GiB CSV | 21.5M | one (`status`, 3 values) | 0.95 s |
+| | | one (`value_b`, 100,000 values, exact) | 1.53 s |
+| | | all 12 (ids and times approximate) | 5.5 s |
+| generated 2 GiB inventory, `Cell` | 1.27M | one (`maxPower`) | 1.18 s |
+| | | all 39 | 2.9 s |
+| real bulk CM export (tens of GB), a class of tens of thousands of objects | | all (about 200) | 1.2 s |
+
+On the CSV, the counts per value of `region` and `status`, the empty `comment` values, the
+5,000 sites and the 100,000 values of `value_b` with its commonest counts all match Python's
+`csv` module (41 s). Estimates for columns of unique values came within 2% of the true count.
+
 ## M12 find and replace (2026-12-15)
 
 `mlog replace` (release build) on a generated 10 GiB log (97M lines), in the page cache.

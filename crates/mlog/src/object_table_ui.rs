@@ -260,6 +260,18 @@ impl ObjectTableView {
         }
     }
 
+    /// Opens the statistics window on `column`.
+    pub fn show_stats(&mut self, column: usize) {
+        self.query.show_stats(column);
+    }
+
+    /// The statistics window, when open.
+    pub fn stats_window(&mut self, ctx: &egui::Context) {
+        if crate::table_ui::stats_window(ctx, &mut self.query, &mut self.view, &self.columns) {
+            self.synced_line = None;
+        }
+    }
+
     /// The row of the object of this class that holds `line` (or the nearest one after it,
     /// when no object of the class holds it and rows are in file order).
     pub fn row_of_line(&self, snapshot: &Snapshot, line: u64) -> Option<u64> {

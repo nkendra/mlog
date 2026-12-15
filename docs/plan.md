@@ -286,6 +286,17 @@ number of different values (about 40 bytes each). **Not done:** several rules at
 GUI (the engine and CLI order them, the window has one), and replacements in an XML object
 table's attributes.
 
+**2026-12-15, column statistics (P2).** A column's menu opens Column Statistics: empty values,
+numbers, different values, minimum, maximum and mean, and the 50 most common values, over the
+rows shown; clicking a value filters to it, and the statistics follow the filter. The MCP tool
+`table_stats` and `mlog table --stats` give the same for many columns in one pass. Counting is
+exact up to 500,000 different values per column (fewer per column when many are counted at
+once); past that, a Misra–Gries summary keeps the common values and a HyperLogLog sketch
+estimates the number of different values, so memory stays bounded on any file. Parts are
+added up in file order as they finish, so results don't depend on thread timing. On the 2 GiB
+CSV, one column takes about 1 s and all 12 take 5.5 s; the counts match Python's `csv` module.
+On the real export, every attribute of a class of tens of thousands of objects takes 1.2 s.
+
 ## Risks
 
 | Risk | Mitigation |

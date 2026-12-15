@@ -18,6 +18,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::checks;
+use crate::column_stats::ColumnStats;
 use crate::decode;
 use crate::document::{Document, DocumentOptions, Snapshot, Status};
 use crate::findings::{self, Finding, Kind, Severity};
@@ -306,6 +307,22 @@ pub struct TablePage {
     pub matching: u64,
     /// Pass as `offset` for the next page.
     pub next_offset: Option<u64>,
+}
+
+/// Statistics of a table's columns, over the rows that pass a filter.
+#[derive(Debug, Serialize)]
+pub struct TableStats {
+    /// Rows in the table, and those that pass the filter.
+    pub total: u64,
+    pub matching: u64,
+    pub columns: Vec<ColumnSummary>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ColumnSummary {
+    pub column: String,
+    #[serde(flatten)]
+    pub stats: ColumnStats,
 }
 
 #[derive(Debug, Serialize)]
@@ -1352,59 +1369,14 @@ impl Workspace {
         limit: usize,
     ) -> Result<TablePage> {
         let f = self.file(path)?;
-        if f.doc.status().indexing {
-            return Err("The file is still being indexed; try again in a little while".into());
-        }
         let mut slot = f.table.lock().unwrap();
-        let class_number = match class {
-            Some(name) => {
-                let index = self.objects(&f)?;
-                Some(
-                    index
-                        .class_number(name)
-                        .ok_or_else(|| format!("No class {name:?}; object_classes lists them"))?,
-                )
-            }
-            None => None,
-        };
-        if slot.as_ref().is_none_or(|s| s.class != class_number) {
-            *slot = Some(self.open_table(&f, class_number)?);
-        }
-        let state = slot.as_mut().unwrap();
-
-        // The rows: the last ones again, or filtered and sorted afresh.
-        let filter = self.redactor.restore(filter.trim(), false);
+        let state = self.table_state(&f, &mut slot, class)?;
         let key = sort
             .map(|name| {
                 table_query::column(&state.names, name).map(|column| SortKey { column, descending })
             })
             .transpose()?;
-        let reuse = state
-            .last
-            .as_ref()
-            .is_some_and(|(f, k, _)| *f == filter && *k == key);
-        if !reuse {
-            let (progress, cancel) = (ScanProgress::default(), AtomicBool::new(false));
-            let mut order = RowOrder::new(state.all.clone());
-            if !filter.is_empty() {
-                let parsed = Filter::parse(&filter, &state.names)?;
-                let set = state
-                    .source
-                    .engine()
-                    .filter(&parsed, &progress, &cancel)
-                    .map_err(|e| e.to_string())?;
-                order = RowOrder::new(Rows::Matching(Arc::new(set)));
-            }
-            if let Some(key) = key {
-                let sorted = state
-                    .source
-                    .engine()
-                    .sort(&order.rows, key, &progress, &cancel)
-                    .map_err(|e| e.to_string())?;
-                order.sorted = Some((key, Arc::new(sorted)));
-            }
-            state.last = Some((filter, key, order));
-        }
+        Self::find_rows(state, &self.redactor.restore(filter.trim(), false), key)?;
         let order = &state.last.as_ref().unwrap().2;
 
         // The columns.
@@ -1471,6 +1443,127 @@ impl Workspace {
             matching: order.len(),
             next_offset: (shown < order.len()).then_some(shown),
         })
+    }
+
+    /// Statistics of a table's columns (all when `columns` is empty) over the rows that pass
+    /// `filter`: empty values, numbers, different values, minimum and maximum, and up to `top`
+    /// most common values each. The table is the one [`Workspace::query_table`] reads.
+    pub fn table_stats(
+        &self,
+        path: &str,
+        class: Option<&str>,
+        filter: &str,
+        columns: &[String],
+        top: usize,
+    ) -> Result<TableStats> {
+        let f = self.file(path)?;
+        let mut slot = f.table.lock().unwrap();
+        let state = self.table_state(&f, &mut slot, class)?;
+        let filter = self.redactor.restore(filter.trim(), false);
+        // Any order of the same filter's rows will do.
+        let key = state
+            .last
+            .as_ref()
+            .filter(|(f, _, _)| *f == filter)
+            .and_then(|(_, k, _)| *k);
+        Self::find_rows(state, &filter, key)?;
+        let rows = state.last.as_ref().unwrap().2.rows.clone();
+        let wanted: Vec<usize> = if columns.is_empty() {
+            (0..state.names.len()).collect()
+        } else {
+            columns
+                .iter()
+                .map(|c| table_query::column(&state.names, c))
+                .collect::<Result<_>>()?
+        };
+        let (progress, cancel) = (ScanProgress::default(), AtomicBool::new(false));
+        let stats = state
+            .source
+            .engine()
+            .stats(&rows, &wanted, top.clamp(1, 100), &progress, &cancel)
+            .map_err(|e| e.to_string())?;
+        let max = self.options.limits.max_line;
+        let text = |t: Option<String>| t.map(|t| self.redact(&cut(&t, max)));
+        Ok(TableStats {
+            total: state.all.len(),
+            matching: rows.len(),
+            columns: wanted
+                .iter()
+                .zip(stats)
+                .map(|(&i, s)| ColumnSummary {
+                    column: state.names[i].clone(),
+                    stats: ColumnStats {
+                        min_text: text(s.min_text),
+                        max_text: text(s.max_text),
+                        top: s
+                            .top
+                            .into_iter()
+                            .map(|(v, n)| (self.redact(&cut(&v, max)), n))
+                            .collect(),
+                        ..s
+                    },
+                })
+                .collect(),
+        })
+    }
+
+    /// The file's table for `class` (none for CSV or TSV), opened if it isn't already.
+    fn table_state<'s>(
+        &self,
+        f: &OpenFile,
+        slot: &'s mut Option<TableState>,
+        class: Option<&str>,
+    ) -> Result<&'s mut TableState> {
+        if f.doc.status().indexing {
+            return Err("The file is still being indexed; try again in a little while".into());
+        }
+        let class_number = match class {
+            Some(name) => {
+                let index = self.objects(f)?;
+                Some(
+                    index
+                        .class_number(name)
+                        .ok_or_else(|| format!("No class {name:?}; object_classes lists them"))?,
+                )
+            }
+            None => None,
+        };
+        if slot.as_ref().is_none_or(|s| s.class != class_number) {
+            *slot = Some(self.open_table(f, class_number)?);
+        }
+        Ok(slot.as_mut().unwrap())
+    }
+
+    /// Makes `state.last` the rows that pass `filter` (pseudonyms already restored), in `key`'s
+    /// order: the last ones again, or filtered and sorted afresh.
+    fn find_rows(state: &mut TableState, filter: &str, key: Option<SortKey>) -> Result<()> {
+        let reuse = state
+            .last
+            .as_ref()
+            .is_some_and(|(f, k, _)| f == filter && *k == key);
+        if !reuse {
+            let (progress, cancel) = (ScanProgress::default(), AtomicBool::new(false));
+            let mut order = RowOrder::new(state.all.clone());
+            if !filter.is_empty() {
+                let parsed = Filter::parse(filter, &state.names)?;
+                let set = state
+                    .source
+                    .engine()
+                    .filter(&parsed, &progress, &cancel)
+                    .map_err(|e| e.to_string())?;
+                order = RowOrder::new(Rows::Matching(Arc::new(set)));
+            }
+            if let Some(key) = key {
+                let sorted = state
+                    .source
+                    .engine()
+                    .sort(&order.rows, key, &progress, &cancel)
+                    .map_err(|e| e.to_string())?;
+                order.sorted = Some((key, Arc::new(sorted)));
+            }
+            state.last = Some((filter.to_string(), key, order));
+        }
+        Ok(())
     }
 
     /// A file's table: its CSV or TSV records, or the objects of `class`.
@@ -2416,5 +2509,25 @@ mod tests {
             ws.query_table(p, None, "", None, false, &["nope".into()], 0, 5)
                 .is_err()
         );
+
+        // Statistics of the down hosts (the last filter, kept); the address redacted.
+        let stats = ws.table_stats(p, None, "status = DOWN", &[], 2).unwrap();
+        assert_eq!((stats.total, stats.matching), (30, 10));
+        let names: Vec<&str> = stats.columns.iter().map(|c| c.column.as_str()).collect();
+        assert_eq!(names, ["host", "status", "load", "note"]);
+        let status = &stats.columns[1].stats;
+        assert_eq!(status.top, vec![("DOWN".to_string(), 10)]);
+        let load = &stats.columns[2].stats;
+        assert!(load.numeric());
+        assert_eq!((load.min_number, load.max_number), (Some(0.0), Some(27.0)));
+        let notes = ws.table_stats(p, None, "", &["note".into()], 5).unwrap();
+        let note = &notes.columns[0].stats;
+        assert_eq!(notes.matching, 30);
+        assert_eq!(note.distinct, 2);
+        assert_eq!(note.top[0], ("ok".to_string(), 29));
+        assert!(!note.top[1].0.contains("10.1.2.3"), "{:?}", note.top);
+        let json = serde_json::to_value(&notes).unwrap();
+        assert_eq!(json["columns"][0]["column"], "note");
+        assert_eq!(json["columns"][0]["distinct"], 2);
     }
 }

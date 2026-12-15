@@ -7,6 +7,7 @@
 //! `docs/architecture.md`, section 5.
 
 pub mod checks;
+pub mod column_stats;
 pub mod decode;
 pub mod document;
 pub mod findings;

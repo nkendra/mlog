@@ -21,17 +21,19 @@ objects, so work from profiles and counts, not by reading objects one at a time.
    object, not a sample. A check that fails for nearly every object of a class usually means
    the file's model differs from the pack's (for example a vendor's own parent class), not
    thousands of errors; say so.
-4. **`profile_class`** for the classes the user cares about. It samples objects (up to 2,000,
-   spread over the file) and reports, per attribute, how many objects have it, how many
-   distinct values there are, the commonest values and numeric ranges. `varying` lists the
-   attributes that differ; `constant` lists the rest with their one value.
+4. **`table_stats`** for the classes the user cares about, with `class` and no `columns`: per
+   attribute, over every object of the class, how many are empty, how many different values
+   there are, the minimum, maximum and mean of numbers, and the commonest values with counts
+   (`top`, 5 by default). An attribute with one value is constant; one with a few values, one
+   of them rare, is where to look. It takes about a second per million objects. (For a quick
+   look at a huge class, **`profile_class`** samples up to 2,000 objects instead.) Add a
+   `filter` to compare groups, such as the cells of one site or one state.
 5. Look for outliers: a value used by a handful of objects when nearly all use another, an
-   attribute some objects lack, numbers outside the usual range. A sample can miss rare
-   values; confirm with **`query_table`**, which checks every object of the class: `class`,
-   a `filter` such as `power = 99`, `power > 46 or power = ""` or `state != UNLOCKED`, and the
-   `columns` you want. It gives the exact count (`matching`) and the rows with their paths and
-   lines; `sort` ranks them. (`search` finds text in any line, such as
-   `<power>99</power>` with mode `fixed`.)
+   attribute some objects lack, numbers outside the usual range. List them with
+   **`query_table`**: `class`, a `filter` such as `power = 99`, `power > 46 or power = ""` or
+   `state != UNLOCKED`, and the `columns` you want. It gives the exact count (`matching`) and
+   the rows with their paths and lines; `sort` ranks them. (`search` finds text in any line,
+   such as `<power>99</power>` with mode `fixed`.)
 6. For each suspect line, **`get_object`** on the object it belongs to (search results give
    lines; `find_objects` and `object_children` give paths). Compare it with a typical peer.
 7. References: **`object_references`** lists lines that refer to an object. A reference that
@@ -42,8 +44,8 @@ objects, so work from profiles and counts, not by reading objects one at a time.
 - **`add_finding`** for each issue, with the object's path in `object`, the line, the values
   you compared, and how many objects are affected. Group many identical issues into one
   finding with the count and a few examples.
-- Say what you sampled. "In a sample of 300 of 45,000 cells" is honest; "all cells" needs a
-  search to back it.
+- Say what you sampled. "In a sample of 300 of 45,000 cells" is honest; "all cells" needs
+  `table_stats`, `query_table` or a search to back it.
 
 ## Things to know
 

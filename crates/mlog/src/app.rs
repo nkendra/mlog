@@ -1773,6 +1773,10 @@ fn table_area(ui: &mut Ui, tab: &mut Tab, full: egui::Rect, active: usize, style
     if let Some(f) = response.filter_value {
         table.filter_to(f);
     }
+    if let Some(column) = response.stats {
+        table.show_stats(column);
+    }
+    table.stats_window(ui.ctx());
     if let Some(text) = response.copy {
         ui.ctx().copy_text(text);
     }
@@ -1867,6 +1871,10 @@ fn object_table_area(
     if let Some(f) = response.filter_value {
         table.filter_to(f);
     }
+    if let Some(column) = response.stats {
+        table.show_stats(column);
+    }
+    table.stats_window(ui.ctx());
     if let Some(text) = response.copy {
         ui.ctx().copy_text(text);
     }

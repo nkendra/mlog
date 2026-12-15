@@ -236,6 +236,18 @@ impl CsvTable {
         }
     }
 
+    /// Opens the statistics window on `column`.
+    pub fn show_stats(&mut self, column: usize) {
+        self.query.show_stats(column);
+    }
+
+    /// The statistics window, when open.
+    pub fn stats_window(&mut self, ctx: &egui::Context) {
+        if crate::table_ui::stats_window(ctx, &mut self.query, &mut self.view, &self.names) {
+            self.synced_line = None;
+        }
+    }
+
     /// The row that holds `line`, or the nearest one shown.
     pub fn row_of_line(&self, line: u64) -> Option<u64> {
         let r = self.records.as_ref()?;

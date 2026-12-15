@@ -135,6 +135,19 @@ pub enum Command {
         /// XML: use this pack folder's rules instead of the pack mlog would pick.
         #[arg(long, requires = "class")]
         pack: Option<PathBuf>,
+        /// Print statistics of these columns (comma-separated; all when none are given) over
+        /// the rows that pass the filter, instead of rows.
+        #[arg(
+            long,
+            value_name = "COLUMNS",
+            num_args = 0..=1,
+            default_missing_value = "",
+            conflicts_with = "sort"
+        )]
+        stats: Option<String>,
+        /// With --stats: the most common values to print per column.
+        #[arg(long, default_value_t = 5, requires = "stats")]
+        top: usize,
     },
     /// Packs: list the ones mlog finds, or check one.
     Packs {
@@ -340,6 +353,8 @@ pub fn run(command: Command) -> ExitCode {
             desc,
             class: Some(class),
             pack,
+            stats,
+            top,
             ..
         } => object_table_cmd(
             &file,
@@ -354,6 +369,8 @@ pub fn run(command: Command) -> ExitCode {
                 filter,
                 sort,
                 desc,
+                stats: stats.map(|s| stats_columns(&s)),
+                top,
             },
         ),
         Command::Table {
@@ -366,6 +383,8 @@ pub fn run(command: Command) -> ExitCode {
             filter,
             sort,
             desc,
+            stats,
+            top,
             ..
         } => table_cmd(
             &file,
@@ -378,6 +397,8 @@ pub fn run(command: Command) -> ExitCode {
                 filter,
                 sort,
                 desc,
+                stats: stats.map(|s| stats_columns(&s)),
+                top,
             },
         ),
         Command::Search {
@@ -1465,6 +1486,16 @@ fn object_table_cmd(
         )?;
         order = RowOrder::new(Rows::Matching(std::sync::Arc::new(set)));
     }
+    if let Some(columns) = &args.stats {
+        return print_stats(
+            &mut out,
+            &table,
+            &order.rows,
+            &table.columns,
+            columns,
+            args.top,
+        );
+    }
     if let Some(name) = &args.sort {
         let column = table_query::column(&table.columns, name).map_err(io::Error::other)?;
         let key = SortKey {
@@ -1518,6 +1549,110 @@ struct TableArgs {
     filter: Option<String>,
     sort: Option<String>,
     desc: bool,
+    /// Print these columns' statistics (all when empty) instead of rows.
+    stats: Option<Vec<String>>,
+    top: usize,
+}
+
+/// `a,b` → `["a", "b"]`; empty for all columns.
+fn stats_columns(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// Prints `--stats`: each column's statistics, with timing.
+fn print_stats(
+    out: &mut impl Write,
+    engine: &dyn mlog_core::table_query::Engine,
+    rows: &mlog_core::table_query::Rows,
+    names: &[String],
+    columns: &[String],
+    top: usize,
+) -> io::Result<()> {
+    use mlog_core::table::ScanProgress;
+    let wanted: Vec<usize> = if columns.is_empty() {
+        (0..names.len()).collect()
+    } else {
+        columns
+            .iter()
+            .map(|c| mlog_core::table_query::column(names, c))
+            .collect::<Result<_, _>>()
+            .map_err(io::Error::other)?
+    };
+    let started = Instant::now();
+    let (progress, cancel) = (ScanProgress::default(), AtomicBool::new(false));
+    let stats = engine.stats(rows, &wanted, top, &progress, &cancel)?;
+    writeln!(
+        out,
+        "stats:    {} rows, {} column{} in {:.2} s",
+        format::count(rows.len()),
+        wanted.len(),
+        if wanted.len() == 1 { "" } else { "s" },
+        started.elapsed().as_secs_f64()
+    )?;
+    for (&i, s) in wanted.iter().zip(&stats) {
+        writeln!(out)?;
+        let distinct = if s.exact {
+            format!("{} different", format::count(s.distinct))
+        } else {
+            format!("about {} different", format::count(s.distinct))
+        };
+        let mut head = format!("{}: {distinct}", names[i]);
+        if s.empty > 0 {
+            head.push_str(&format!(", {} empty", format::count(s.empty)));
+        }
+        if s.numeric() {
+            head.push_str(", all numbers");
+        } else if s.numbers > 0 {
+            head.push_str(&format!(", {} numbers", format::count(s.numbers)));
+        }
+        writeln!(out, "{head}")?;
+        if let (Some(min), Some(max), Some(mean)) = (s.min_number, s.max_number, s.mean) {
+            writeln!(
+                out,
+                "    min {}  max {}  mean {}",
+                format::number(min),
+                format::number(max),
+                format::number(mean)
+            )?;
+        }
+        if !s.numeric()
+            && let (Some(min), Some(max)) = (&s.min_text, &s.max_text)
+        {
+            writeln!(out, "    first {}  last {}", short(min, 40), short(max, 40))?;
+        }
+        let width = s.top.first().map_or(1, |(_, n)| format::count(*n).len());
+        for (value, n) in &s.top {
+            writeln!(
+                out,
+                "    {:>width$}  {:>6}  {}",
+                format::count(*n),
+                format::share(*n, s.rows),
+                short(value, 60)
+            )?;
+        }
+        if !s.exact {
+            writeln!(
+                out,
+                "    (too many different values to count exactly: the number is an estimate, \
+                 and counts may be low)"
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// `text` on one line, cut to `max` characters.
+fn short(text: &str, max: usize) -> String {
+    let one = text.replace('\n', "⏎");
+    if one.chars().count() > max {
+        format!("{}…", one.chars().take(max - 1).collect::<String>())
+    } else {
+        one
+    }
 }
 
 fn table_cmd(path: &Path, args: TableArgs) -> io::Result<()> {
@@ -1641,6 +1776,14 @@ fn table_cmd(path: &Path, args: TableArgs) -> io::Result<()> {
             started.elapsed().as_secs_f64()
         )?;
         order = RowOrder::new(Rows::Matching(std::sync::Arc::new(set)));
+    }
+    if let Some(columns) = &args.stats {
+        let engine = table_query::CsvEngine {
+            snapshot: snapshot.clone(),
+            records: std::sync::Arc::new(records),
+            dialect,
+        };
+        return print_stats(&mut out, &engine, &order.rows, &names, columns, args.top);
     }
     if let Some(name) = &args.sort {
         let column = table_query::column(&names, name).map_err(io::Error::other)?;

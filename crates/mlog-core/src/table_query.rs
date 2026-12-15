@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use regex::Regex;
 
+use crate::column_stats::{ColumnStats, Counter, Merger};
 use crate::decode;
 use crate::document::Snapshot;
 use crate::lineset::LineSet;
@@ -204,7 +205,7 @@ impl Value {
     }
 }
 
-fn number(text: &str) -> Option<f64> {
+pub(crate) fn number(text: &str) -> Option<f64> {
     let t = text.trim();
     let first = *t.as_bytes().first()?;
     if !(first.is_ascii_digit() || matches!(first, b'-' | b'+' | b'.')) {
@@ -736,6 +737,41 @@ where
     F: Fn(&Range<u64>) -> S + Sync,
     G: Fn(&mut S, u64, &str) + Sync,
 {
+    pass_with(
+        snapshot,
+        records,
+        from,
+        to,
+        only,
+        progress,
+        cancel,
+        start,
+        visit,
+        |_, s| Some(s),
+    )
+}
+
+/// [`pass`], handing each finished part's state to `done(part, state)` on its thread. Parts
+/// are numbered from 0 in file order; the states `done` returns are kept.
+#[allow(clippy::too_many_arguments)]
+fn pass_with<S, F, G, D>(
+    snapshot: &Snapshot,
+    records: &Records,
+    from: u64,
+    to: u64,
+    only: Option<&LineSet>,
+    progress: &ScanProgress,
+    cancel: &AtomicBool,
+    start: F,
+    visit: G,
+    done: D,
+) -> io::Result<Vec<S>>
+where
+    S: Send,
+    F: Fn(&Range<u64>) -> S + Sync,
+    G: Fn(&mut S, u64, &str) + Sync,
+    D: Fn(usize, S) -> Option<S> + Sync,
+{
     let mut parts = plan(snapshot, records, from, to)?;
     if let Some(set) = only {
         parts.retain(|p| set.rank(p.records.start) < set.rank(p.records.end));
@@ -812,7 +848,9 @@ where
                     progress
                         .bytes
                         .fetch_add(part.bytes.end - part.bytes.start, Ordering::Relaxed);
-                    results.lock().unwrap().push((i, state));
+                    if let Some(state) = done(i, state) {
+                        results.lock().unwrap().push((i, state));
+                    }
                 }
             });
         }
@@ -899,6 +937,16 @@ pub trait Engine: Send + Sync {
         progress: &ScanProgress,
         cancel: &AtomicBool,
     ) -> io::Result<Vec<u32>>;
+
+    /// Statistics of `columns` over `rows`, each with up to `top` common values.
+    fn stats(
+        &self,
+        rows: &Rows,
+        columns: &[usize],
+        top: usize,
+        progress: &ScanProgress,
+        cancel: &AtomicBool,
+    ) -> io::Result<Vec<ColumnStats>>;
 }
 
 /// A CSV or TSV file's rows: records, header excluded.
@@ -942,6 +990,67 @@ impl Engine for CsvEngine {
             cancel,
         )
     }
+
+    fn stats(
+        &self,
+        rows: &Rows,
+        columns: &[usize],
+        top: usize,
+        progress: &ScanProgress,
+        cancel: &AtomicBool,
+    ) -> io::Result<Vec<ColumnStats>> {
+        stats(
+            &self.snapshot,
+            &self.records,
+            &self.dialect,
+            rows,
+            columns,
+            top,
+            progress,
+            cancel,
+        )
+    }
+}
+
+/// Statistics of `columns` over `rows`, each with up to `top` common values.
+#[allow(clippy::too_many_arguments)]
+pub fn stats(
+    snapshot: &Snapshot,
+    records: &Records,
+    d: &Dialect,
+    rows: &Rows,
+    columns: &[usize],
+    top: usize,
+    progress: &ScanProgress,
+    cancel: &AtomicBool,
+) -> io::Result<Vec<ColumnStats>> {
+    let (from, to) = rows.bounds();
+    let only = match rows {
+        Rows::All { .. } => None,
+        Rows::Matching(set) => Some(set.as_ref()),
+    };
+    let merger = Mutex::new(Merger::new(columns.len()));
+    pass_with(
+        snapshot,
+        records,
+        from,
+        to,
+        only,
+        progress,
+        cancel,
+        |_| (Counter::new(columns.len()), Vec::new()),
+        |(counter, spans): &mut (Counter, Vec<Range<usize>>), _, text| {
+            let mut fields = Fields::new(text, d, spans);
+            for (k, &column) in columns.iter().enumerate() {
+                counter.push(k, &fields.get(column));
+            }
+        },
+        |part, (counter, _)| {
+            merger.lock().unwrap().add(part, counter);
+            None
+        },
+    )?;
+    Ok(merger.into_inner().unwrap().finish(top))
 }
 
 // ---- Rows shown -----------------------------------------------------------------------------
@@ -1621,6 +1730,81 @@ mod tests {
             assert_eq!(view.row_of(record), Some(row));
         }
         assert_eq!(view.row_of(set.nth(0).unwrap() + 1), None);
+    }
+
+    #[test]
+    fn column_statistics_of_a_file() {
+        let (file, _) = csv_file(20_000, 97);
+        let (_doc, snapshot, records) = open(file.path());
+        let d = Dialect::default();
+        let cols = names(&["id", "group", "value", "note"]);
+        let (p, c) = (ScanProgress::default(), AtomicBool::new(false));
+        let all = table::read_rows(&snapshot, &records, &d, 1, records.len(), 1 << 20).unwrap();
+        let rows = Rows::All {
+            first: 1,
+            end: records.len(),
+        };
+        let stats = stats(&snapshot, &records, &d, &rows, &[2, 1, 3], 3, &p, &c).unwrap();
+        let values: Vec<f64> = all
+            .iter()
+            .filter_map(|r| r.fields[2].parse().ok())
+            .collect();
+        let v = &stats[0];
+        assert_eq!(v.rows, 20_000);
+        assert_eq!(v.empty, 20_000 / 17);
+        assert!(v.numeric() && v.exact);
+        assert_eq!(v.numbers, values.len() as u64);
+        assert_eq!(v.min_number, values.iter().copied().reduce(f64::min));
+        assert_eq!(v.max_number, values.iter().copied().reduce(f64::max));
+        let mean = values.iter().sum::<f64>() / values.len() as f64;
+        assert!((v.mean.unwrap() - mean).abs() < 1e-9);
+        let distinct: std::collections::HashSet<&str> = all
+            .iter()
+            .map(|r| r.fields[2].as_str())
+            .filter(|f| !f.is_empty())
+            .collect();
+        assert_eq!(v.distinct, distinct.len() as u64);
+        // Groups: five, 4,000 each, in text order when tied.
+        let g = &stats[1];
+        assert_eq!(g.distinct, 5);
+        assert_eq!(
+            g.top,
+            vec![
+                ("g0".into(), 4000),
+                ("g1".into(), 4000),
+                ("g2".into(), 4000)
+            ]
+        );
+        assert_eq!(
+            (g.min_text.as_deref(), g.max_text.as_deref()),
+            (Some("g0"), Some("g4"))
+        );
+        assert!(!g.numeric());
+        // Notes with a quoted newline are one value each.
+        assert_eq!(stats[2].distinct, 13 + 20_000 / 97);
+
+        // Over a filter's matches.
+        let f = Filter::parse("group = g3", &cols).unwrap();
+        let set = filter(&snapshot, &records, &d, &f, &p, &c).unwrap();
+        let shown = Rows::Matching(Arc::new(set));
+        let stats = stats_of(&snapshot, &records, &d, &shown, &[1], &p, &c);
+        assert_eq!(stats.rows, 4000);
+        assert_eq!(stats.top, vec![("g3".into(), 4000)]);
+    }
+
+    fn stats_of(
+        snapshot: &Snapshot,
+        records: &Records,
+        d: &Dialect,
+        rows: &Rows,
+        columns: &[usize],
+        p: &ScanProgress,
+        c: &AtomicBool,
+    ) -> ColumnStats {
+        stats(snapshot, records, d, rows, columns, 10, p, c)
+            .unwrap()
+            .pop()
+            .unwrap()
     }
 
     #[test]

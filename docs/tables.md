@@ -92,6 +92,26 @@ order. The column's menu does the same, and the × beside "sorted by" goes back 
 The sort stays when the filter changes, and the cursor stays on its row when that row is still
 shown.
 
+## Column statistics
+
+A column's menu (right-click its header) has **Column Statistics…**. It counts the column over
+the rows shown, all of them or those that pass the filter:
+
+- how many values are empty, how many are numbers, and how many are different;
+- the minimum, maximum and mean of the numbers, or the first and last value in text order;
+- the 50 most common values, with counts and shares. Click one to filter to it; right-click to
+  exclude it.
+
+The statistics follow the rows: a new filter counts again. The Column menu in the window moves
+to another column. Values are compared as filters compare them, without surrounding spaces;
+in an object table, a repeated attribute's values count as one value, joined with "; ".
+
+Counting reads every row, on several threads: about a second for a column of a 2 GiB file or of
+a million objects. Up to 500,000 different values are counted exactly. A column with more, such
+as an id, is counted approximately: the number of different values becomes an estimate
+(within about 2%), and the most common values still show, with counts that may be low. The
+window says so when that happens.
+
 ## Object tables
 
 Once an XML file's objects are indexed, View > Object Table shows one class's objects as rows:
@@ -116,8 +136,11 @@ million objects in the page cache.
 
 With Claude enabled (`mlog setup claude`), the MCP tool `query_table` reads the same tables:
 a CSV or TSV file, or with `class` an XML file's objects, with a filter in this language, a
-sort, the columns wanted, and pages. Values are redacted as in the other tools. The table and
-its last filter and sort are kept for the session, so later pages come at once.
+sort, the columns wanted, and pages. `table_stats` gives the column statistics above for some
+columns, or all of them in one pass, over the rows that pass a filter: a quick way to see which
+settings vary across a class and which values are rare. Values are redacted as in the other
+tools. The table and its last filter and sort are kept for the session, so later pages come at
+once.
 
 ## From the command line
 
@@ -133,4 +156,13 @@ output gives the time each step took. For an XML file's objects, name a class:
 
 ```sh
 mlog table inventory.xml --class Cell --where 'maxPower > 40 and operState = DISABLED' --sort maxPower --desc
+```
+
+`--stats` prints column statistics instead of rows: for the columns named (comma-separated),
+or for every column, over the rows that pass `--where`. `--top N` sets how many common values
+to print (5 by default).
+
+```sh
+mlog table data.csv --stats status,region --where 'value > 500'
+mlog table inventory.xml --class Cell --stats --top 3
 ```

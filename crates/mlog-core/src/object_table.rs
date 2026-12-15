@@ -15,6 +15,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::column_stats::{ColumnStats, Counter, Merger};
 use crate::decode;
 use crate::document::Snapshot;
 use crate::lineset::LineSet;
@@ -214,6 +215,27 @@ impl ObjectTable {
         F: Fn() -> S + Sync,
         G: Fn(&mut S, u64, &Object, &str, &mut dyn Cells) + Sync,
     {
+        self.pass_with(only, progress, cancel, start, visit, |_, s| Some(s))
+    }
+
+    /// [`pass`](Self::pass), handing each finished run's state to `done(run, state)` on its
+    /// thread. Runs are numbered from 0 in position order; the states `done` returns are
+    /// kept.
+    pub fn pass_with<S, F, G, D>(
+        &self,
+        only: Option<&LineSet>,
+        progress: &ScanProgress,
+        cancel: &AtomicBool,
+        start: F,
+        visit: G,
+        done: D,
+    ) -> io::Result<Vec<S>>
+    where
+        S: Send,
+        F: Fn() -> S + Sync,
+        G: Fn(&mut S, u64, &Object, &str, &mut dyn Cells) + Sync,
+        D: Fn(usize, S) -> Option<S> + Sync,
+    {
         let n = self.objects.len() as u64;
         // Sized by the objects wanted, so a few thousand of a big class still use every thread.
         let wanted = only.map_or(n, LineSet::len);
@@ -244,7 +266,9 @@ impl ObjectTable {
                             return;
                         }
                         progress.bytes.fetch_add(b - a, Ordering::Relaxed);
-                        results.lock().unwrap().push((i, state));
+                        if let Some(state) = done(i, state) {
+                            results.lock().unwrap().push((i, state));
+                        }
                     }
                 });
             }
@@ -427,6 +451,37 @@ impl Engine for ObjectTable {
         }
         sort_values(&keys.finish()?, key.descending, cancel)
     }
+
+    fn stats(
+        &self,
+        rows: &Rows,
+        columns: &[usize],
+        top: usize,
+        progress: &ScanProgress,
+        cancel: &AtomicBool,
+    ) -> io::Result<Vec<ColumnStats>> {
+        let only = match rows {
+            Rows::All { .. } => None,
+            Rows::Matching(set) => Some(set.as_ref()),
+        };
+        let merger = Mutex::new(Merger::new(columns.len()));
+        self.pass_with(
+            only,
+            progress,
+            cancel,
+            || Counter::new(columns.len()),
+            |counter, _, _, _, cells| {
+                for (k, &column) in columns.iter().enumerate() {
+                    counter.push(k, &cells.cell(column));
+                }
+            },
+            |run, counter| {
+                merger.lock().unwrap().add(run, counter);
+                None
+            },
+        )?;
+        Ok(merger.into_inner().unwrap().finish(top))
+    }
 }
 
 #[cfg(test)]
@@ -572,5 +627,48 @@ mod tests {
         let mut want = powers.clone();
         want.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         assert_eq!(powers, want);
+    }
+
+    #[test]
+    fn object_table_statistics() {
+        let sites = 3000;
+        let (_dir, _doc, table) = open(&inventory(sites));
+        let (p, c) = (ScanProgress::default(), AtomicBool::new(false));
+        let all: Vec<u64> = (0..table.objects.len() as u64).collect();
+        let (rows, _) = table.read(&all).unwrap();
+        let col = |name: &str| table.columns.iter().position(|c| c == name).unwrap();
+        let (power, state, band) = (col("power"), col("state"), col("band"));
+        let stats = table
+            .stats(&table.rows(), &[state, power, band], 2, &p, &c)
+            .unwrap();
+        let count = |k: usize, v: &str| rows.iter().filter(|r| r.cells[k] == v).count() as u64;
+        let locked = count(state, "LOCKED");
+        let unlocked = count(state, "UNLOCKED");
+        assert_eq!(stats[0].rows, rows.len() as u64);
+        assert_eq!(stats[0].distinct, 2);
+        assert!(stats[0].exact);
+        let mut want = vec![
+            ("LOCKED".to_string(), locked),
+            ("UNLOCKED".into(), unlocked),
+        ];
+        want.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        assert_eq!(stats[0].top, want);
+        assert!(stats[1].numeric());
+        let powers: Vec<f64> = rows
+            .iter()
+            .map(|r| r.cells[power].parse().unwrap())
+            .collect();
+        assert_eq!(stats[1].min_number, powers.iter().copied().reduce(f64::min));
+        assert_eq!(stats[1].max_number, powers.iter().copied().reduce(f64::max));
+        // A list's values, joined, count as one value.
+        assert_eq!(stats[2].empty, rows.len() as u64 - sites as u64);
+        assert_eq!(stats[2].top, vec![("n78; n1".to_string(), sites as u64)]);
+
+        // Over a filter's rows.
+        let f = Filter::parse("state = LOCKED", &table.columns).unwrap();
+        let shown = Rows::Matching(Arc::new(table.filter(&f, &p, &c).unwrap()));
+        let stats = table.stats(&shown, &[state], 5, &p, &c).unwrap();
+        assert_eq!(stats[0].rows, locked);
+        assert_eq!(stats[0].top, vec![("LOCKED".to_string(), locked)]);
     }
 }

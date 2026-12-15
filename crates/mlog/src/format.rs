@@ -59,6 +59,29 @@ pub fn percent(done: u64, total: u64) -> String {
     }
 }
 
+/// A number from a table: whole numbers with separators (`"1,234"`), others with up to four
+/// decimals (`"13.5"`), tiny ones in exponent form.
+pub fn number(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        let sign = if v < 0.0 { "-" } else { "" };
+        return format!("{sign}{}", count(v.abs() as u64));
+    }
+    let fixed = format!("{v:.4}");
+    let fixed = fixed.trim_end_matches('0').trim_end_matches('.');
+    if fixed == "0" || fixed == "-0" {
+        return format!("{v:.3e}");
+    }
+    fixed.to_string()
+}
+
+/// `n` as a share of `total`, with one decimal: `"30.0%"`.
+pub fn share(n: u64, total: u64) -> String {
+    if total == 0 {
+        return "0%".into();
+    }
+    format!("{:.1}%", n as f64 * 100.0 / total as f64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,11 +98,18 @@ mod tests {
         assert_eq!(count(896_802_832), "896,802,832");
         assert_eq!(bytes(512), "512 B");
         assert_eq!(bytes(1536), "1.50 KiB");
-        assert_eq!(bytes(60_782_749_732), "56.6 GiB");
+        assert_eq!(bytes(48_318_382_080), "45.0 GiB");
         assert_eq!(bytes(5 * 1024 * 1024 * 1024), "5.00 GiB");
         assert_eq!(percent(1, 2), "50%");
         assert_eq!(percent(3, 1000), "0.3%");
         assert_eq!(percent(999, 1000), "99%");
         assert_eq!(percent(5, 0), "100%");
+        assert_eq!(number(1234.0), "1,234");
+        assert_eq!(number(-7.0), "-7");
+        assert_eq!(number(13.5), "13.5");
+        assert_eq!(number(2.0 / 3.0), "0.6667");
+        assert_eq!(number(0.00001), "1.000e-5");
+        assert_eq!(share(3, 10), "30.0%");
+        assert_eq!(share(1, 0), "0%");
     }
 }
