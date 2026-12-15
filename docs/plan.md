@@ -283,9 +283,8 @@ file order, and one-column replacement in tables. A preview comes before any wri
 to a new file or (confirmed, never while following) the file itself, through a `.partial`
 file. **Exit:** a 10 GB log replaced with groups in 15.6 s, byte-identical to `sed -E`'s
 output (56 s). Redacting every kind runs at about 550 MB/s, and its memory grows with the
-number of different values (about 40 bytes each). **Not done:** several rules at once in the
-GUI (the engine and CLI order them, the window has one), and replacements in an XML object
-table's attributes.
+number of different values (about 40 bytes each). **Not done:** replacements in an XML object
+table's attributes. (Several rules in the window followed on 2026-12-15.)
 
 **2026-12-15, column statistics (P2).** A column's menu opens Column Statistics: empty values,
 numbers, different values, minimum, maximum and mean, and the 50 most common values, over the

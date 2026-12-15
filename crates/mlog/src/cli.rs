@@ -182,6 +182,11 @@ pub enum Command {
         /// sign.
         #[arg(requires = "pattern")]
         replacement: Option<String>,
+        /// Another find and replace, applied after PATTERN and the rules before it, like
+        /// `sed -e … -e …`: a rule sees the text the ones before it made. Repeat for more. -i,
+        /// -F and -W apply to every rule.
+        #[arg(long = "rule", num_args = 2, value_names = ["PAT", "REP"], action = clap::ArgAction::Append)]
+        rules: Vec<String>,
         /// Ignore case.
         #[arg(short, long)]
         ignore_case: bool,
@@ -309,6 +314,7 @@ pub fn run(command: Command) -> ExitCode {
             file,
             pattern,
             replacement,
+            rules,
             ignore_case,
             fixed,
             wildcard,
@@ -329,19 +335,26 @@ pub fn run(command: Command) -> ExitCode {
             } else {
                 search::Mode::Regex
             };
-            let rule = pattern.map(|pattern| mlog_core::transform::Rule {
+            let rule = |pattern: String, replacement: String| mlog_core::transform::Rule {
                 query: search::Query {
                     pattern,
                     mode,
                     ignore_case,
                     invert: false,
                 },
-                replacement: replacement.unwrap_or_default(),
-            });
+                replacement,
+            };
+            let mut all: Vec<_> = pattern
+                .map(|p| rule(p, replacement.unwrap_or_default()))
+                .into_iter()
+                .collect();
+            for pair in rules.chunks(2) {
+                all.push(rule(pair[0].clone(), pair[1].clone()));
+            }
             replace_cmd(
                 &file,
                 ReplaceArgs {
-                    rule,
+                    rules: all,
                     redact,
                     column,
                     delimiter,
@@ -1984,7 +1997,7 @@ fn table_cmd(path: &Path, args: TableArgs) -> io::Result<()> {
 }
 
 struct ReplaceArgs {
-    rule: Option<mlog_core::transform::Rule>,
+    rules: Vec<mlog_core::transform::Rule>,
     redact: Vec<String>,
     column: Option<String>,
     delimiter: Option<String>,
@@ -2096,7 +2109,7 @@ fn replace_cmd(path: &Path, args: ReplaceArgs) -> io::Result<()> {
         }
     };
     let t = Transform::new(Spec {
-        rules: args.rule.into_iter().collect(),
+        rules: args.rules,
         redact,
         column,
     })

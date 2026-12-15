@@ -2031,8 +2031,8 @@ fn find_and_replace() {
     assert!(w.output.ends_with("app.replaced.log"), "{}", w.output);
     {
         let w = &mut harness.state_mut().tabs_mut()[0].replace;
-        w.find = r"Connection (\d+) opened".into();
-        w.replacement = "conn #$1 up".into();
+        w.rules[0].find = r"Connection (\d+) opened".into();
+        w.rules[0].replacement = "conn #$1 up".into();
     }
     harness.run_steps(2);
     harness.get_by_label("Preview").click();
@@ -2107,9 +2107,9 @@ fn find_and_replace() {
     {
         let w = &mut harness.state_mut().tabs_mut()[0].replace;
         w.redact = mlog_core::redact::RedactSettings::none();
-        w.find = "INFO ".into();
-        w.mode = mlog_core::search::Mode::Fixed;
-        w.replacement = "info ".into();
+        w.rules[0].find = "INFO ".into();
+        w.rules[0].mode = mlog_core::search::Mode::Fixed;
+        w.rules[0].replacement = "info ".into();
     }
     harness.get_by_label("Change this file itself").click();
     harness.run_steps(2);
@@ -2128,6 +2128,81 @@ fn find_and_replace() {
     harness.state_mut().tabs_mut()[0].main.follow = true;
     harness.run_steps(2);
     assert!(!harness.state().tabs()[0].replace.in_place);
+}
+
+/// Several rules, applied in turn: the second sees the first's output, and moving a rule up
+/// changes the result. An invalid rule is named.
+#[test]
+fn replace_with_several_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("app.log");
+    let mut text = String::new();
+    for i in 0..5000 {
+        text.push_str(&format!("{i} user=alice level=WARN took {}ms\n", i % 70));
+    }
+    std::fs::write(&log, &text).unwrap();
+    let mut harness = harness(vec![log.clone()]);
+    settle(&mut harness);
+    let idle = |app: &MlogApp| !app.tabs()[0].replace.busy();
+    harness.key_press_modifiers(Modifiers::COMMAND | Modifiers::ALT, Key::F);
+    harness.run_steps(3);
+    harness.get_by_label("Add Rule").click();
+    harness.run_steps(2);
+    harness.get_by_label("Add Rule").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().tabs()[0].replace.rules.len(), 3);
+    {
+        let w = &mut harness.state_mut().tabs_mut()[0].replace;
+        w.rules[0].find = "WARN".into();
+        w.rules[0].mode = mlog_core::search::Mode::Fixed;
+        w.rules[0].replacement = "warn".into();
+        // Matches only the first rule's output.
+        w.rules[1].find = r"level=([a-z]+)".into();
+        w.rules[1].replacement = "[$1]".into();
+        w.rules[2].find = "alice".into();
+        w.rules[2].replacement = "<user>".into();
+    }
+    harness.run_steps(2);
+    harness.get_by_label("Find 3");
+    screenshot(&mut harness, "replace-rules");
+    harness.get_by_label("Write").click();
+    harness.run_steps(2);
+    step_until(&mut harness, "the write", idle);
+    let out = dir.path().join("app.replaced.log");
+    let want = |l: &str| l.replace("level=WARN", "[warn]").replace("alice", "<user>");
+    let wanted: String = text.split_inclusive('\n').map(want).collect();
+    assert!(std::fs::read_to_string(&out).unwrap() == wanted);
+
+    // Rule 2 first: it sees WARN, which it doesn't match, before the other rule lowers it.
+    harness.get_by_label("Move rule 2 up").click();
+    harness.run_steps(2);
+    let w = &harness.state().tabs()[0].replace;
+    assert_eq!(w.rules[0].find, r"level=([a-z]+)");
+    assert_eq!(w.rules[1].find, "WARN");
+    harness.get_by_label("Write").click();
+    harness.run_steps(2);
+    step_until(&mut harness, "the write", idle);
+    let want = |l: &str| l.replace("WARN", "warn").replace("alice", "<user>");
+    let wanted: String = text.split_inclusive('\n').map(want).collect();
+    assert!(std::fs::read_to_string(&out).unwrap() == wanted);
+
+    // A bad pattern names its rule; removing it fixes the run.
+    {
+        let w = &mut harness.state_mut().tabs_mut()[0].replace;
+        w.rules[1].find = "(unclosed".into();
+        w.rules[1].mode = mlog_core::search::Mode::Regex;
+    }
+    harness.get_by_label("Preview").click();
+    harness.run_steps(2);
+    harness.get_by_label_contains("Rule 2: The pattern isn't valid");
+    harness.get_by_label("Remove rule 2").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().tabs()[0].replace.rules.len(), 2);
+    harness.get_by_label("Preview").click();
+    harness.run_steps(2);
+    step_until(&mut harness, "the preview", idle);
+    harness.run_steps(2);
+    harness.get_by_label_contains("5,000 of ");
 }
 
 /// In a table, one column's fields change, quoted when the new text needs it.
@@ -2157,8 +2232,8 @@ fn replace_in_one_column() {
     harness.get_by_label("Column");
     {
         let w = &mut harness.state_mut().tabs_mut()[0].replace;
-        w.find = "east".into();
-        w.replacement = "west, far".into();
+        w.rules[0].find = "east".into();
+        w.rules[0].replacement = "west, far".into();
         w.column = Some(0);
     }
     harness.run_steps(2);

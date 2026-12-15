@@ -20,13 +20,15 @@ use crate::table_ui::Job;
 /// Changes listed in the preview.
 const PREVIEW: usize = 200;
 
+/// Rules a window can hold.
+const MAX_RULES: usize = 20;
+
 /// The window's state, kept per tab.
 pub struct ReplaceWindow {
     pub open: bool,
-    pub find: String,
-    pub replacement: String,
-    pub mode: Mode,
-    pub ignore_case: bool,
+    /// Applied to each line in turn, like `sed -e … -e …`; rows with nothing to find are
+    /// skipped. Never empty.
+    pub rules: Vec<RuleRow>,
     pub redact: RedactSettings,
     /// In a table, the one column to change.
     pub column: Option<usize>,
@@ -52,6 +54,26 @@ struct Done {
     took: Duration,
 }
 
+/// One find-and-replace rule, as typed.
+#[derive(Clone)]
+pub struct RuleRow {
+    pub find: String,
+    pub replacement: String,
+    pub mode: Mode,
+    pub ignore_case: bool,
+}
+
+impl Default for RuleRow {
+    fn default() -> Self {
+        RuleRow {
+            find: String::new(),
+            replacement: String::new(),
+            mode: Mode::Regex,
+            ignore_case: false,
+        }
+    }
+}
+
 /// What the window asks the app to do.
 pub enum ReplaceAction {
     /// Open the file written.
@@ -72,10 +94,7 @@ impl Default for ReplaceWindow {
     fn default() -> Self {
         ReplaceWindow {
             open: false,
-            find: String::new(),
-            replacement: String::new(),
-            mode: Mode::Regex,
-            ignore_case: false,
+            rules: vec![RuleRow::default()],
             redact: RedactSettings::none(),
             column: None,
             output: String::new(),
@@ -93,10 +112,12 @@ impl ReplaceWindow {
     /// Opens the window, starting from the search bar's pattern when nothing is typed yet.
     pub fn show_for(&mut self, path: &Path, search: &Query) {
         self.open = true;
-        if self.find.is_empty() && !search.pattern.is_empty() {
-            self.find = search.pattern.clone();
-            self.mode = search.mode;
-            self.ignore_case = search.ignore_case;
+        let only = self.rules.len() == 1;
+        let first = &mut self.rules[0];
+        if only && first.find.is_empty() && !search.pattern.is_empty() {
+            first.find = search.pattern.clone();
+            first.mode = search.mode;
+            first.ignore_case = search.ignore_case;
         }
         if self.output.is_empty() {
             self.output = transform::default_output(path).display().to_string();
@@ -128,19 +149,31 @@ impl ReplaceWindow {
     }
 
     fn spec(&self, target: &Target) -> Result<Spec, String> {
-        let rules = if self.find.is_empty() {
-            Vec::new()
-        } else {
-            vec![Rule {
+        let several = self.rules.iter().filter(|r| !r.find.is_empty()).count() > 1;
+        let mut rules = Vec::new();
+        for (i, r) in self.rules.iter().enumerate() {
+            if r.find.is_empty() {
+                continue;
+            }
+            let rule = Rule {
                 query: Query {
-                    pattern: self.find.clone(),
-                    mode: self.mode,
-                    ignore_case: self.ignore_case,
+                    pattern: r.find.clone(),
+                    mode: r.mode,
+                    ignore_case: r.ignore_case,
                     invert: false,
                 },
-                replacement: self.replacement.clone(),
-            }]
-        };
+                replacement: r.replacement.clone(),
+            };
+            // Each rule on its own first, so an error names its rule.
+            if several {
+                Transform::new(Spec {
+                    rules: vec![rule.clone()],
+                    ..Spec::default()
+                })
+                .map_err(|e| format!("Rule {}: {e}", i + 1))?;
+            }
+            rules.push(rule);
+        }
         let r = &self.redact;
         let redact = (r.ip || r.email || r.mac || r.tokens).then(|| r.clone());
         let column = match (self.column, &target.table) {
@@ -224,42 +257,11 @@ fn contents(
 ) -> Option<ReplaceAction> {
     let mut action = None;
     let busy = w.running.is_some();
+    rule_rows(ui, w);
     egui::Grid::new("replace-form")
         .num_columns(2)
         .spacing([8.0, 6.0])
         .show(ui, |ui| {
-            ui.label("Find");
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut w.find)
-                        .hint_text("A pattern; leave empty to only redact")
-                        .desired_width(420.0)
-                        .font(egui::TextStyle::Monospace),
-                );
-                egui::ComboBox::from_id_salt("replace-mode")
-                    .selected_text(w.mode.name())
-                    .width(90.0)
-                    .show_ui(ui, |ui| {
-                        for mode in [Mode::Regex, Mode::Fixed, Mode::Wildcard] {
-                            ui.selectable_value(&mut w.mode, mode, mode.name());
-                        }
-                    });
-                ui.toggle_value(&mut w.ignore_case, "Aa")
-                    .on_hover_text("Ignore case");
-            });
-            ui.end_row();
-            ui.label("Replace with");
-            ui.add(
-                egui::TextEdit::singleline(&mut w.replacement)
-                    .hint_text(if w.mode == Mode::Regex {
-                        "Text; $1 or ${name} for a group, $$ for a dollar sign"
-                    } else {
-                        "Text, put in as it is"
-                    })
-                    .desired_width(420.0)
-                    .font(egui::TextStyle::Monospace),
-            );
-            ui.end_row();
             ui.label("Redact");
             ui.horizontal(|ui| {
                 ui.checkbox(&mut w.redact.ip, "IP addresses");
@@ -328,6 +330,124 @@ fn contents(
     ui.separator();
     output_row(ui, w, target, notifier, &mut action);
     action
+}
+
+/// The rules, one row each: find, mode, case, replacement; with buttons to add, move and
+/// remove rows.
+fn rule_rows(ui: &mut Ui, w: &mut ReplaceWindow) {
+    let several = w.rules.len() > 1;
+    // The two text fields share what the labels, mode, case and buttons leave.
+    let field =
+        ((ui.available_width() - if several { 330.0 } else { 260.0 }) / 2.0).clamp(140.0, 420.0);
+    let mut remove = None;
+    let mut raise = None;
+    egui::Grid::new("replace-rules")
+        .num_columns(if several { 4 } else { 3 })
+        .spacing([6.0, 6.0])
+        .show(ui, |ui| {
+            for (i, r) in w.rules.iter_mut().enumerate() {
+                let n = i + 1;
+                ui.label(if several {
+                    format!("Find {n}")
+                } else {
+                    "Find".to_string()
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut r.find)
+                            .id_salt(("replace-find", i))
+                            .hint_text(if i == 0 {
+                                "A pattern; leave empty to only redact"
+                            } else {
+                                "A pattern"
+                            })
+                            .desired_width(field)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    egui::ComboBox::from_id_salt(("replace-mode", i))
+                        .selected_text(r.mode.name())
+                        .width(80.0)
+                        .show_ui(ui, |ui| {
+                            for mode in [Mode::Regex, Mode::Fixed, Mode::Wildcard] {
+                                ui.selectable_value(&mut r.mode, mode, mode.name());
+                            }
+                        });
+                    ui.toggle_value(&mut r.ignore_case, "Aa")
+                        .on_hover_text("Ignore case");
+                });
+                ui.add(
+                    egui::TextEdit::singleline(&mut r.replacement)
+                        .id_salt(("replace-with", i))
+                        .hint_text(if r.mode == Mode::Regex {
+                            "Replace with; $1 or ${name} for a group"
+                        } else {
+                            "Replace with, as it is"
+                        })
+                        .desired_width(field)
+                        .font(egui::TextStyle::Monospace),
+                )
+                .on_hover_text(if r.mode == Mode::Regex {
+                    "$1 or ${name} for a group, $$ for a dollar sign"
+                } else {
+                    "Put in as it is"
+                });
+                if several {
+                    ui.horizontal(|ui| {
+                        // Labelled for screen readers (and tests) by what they do.
+                        let up = ui
+                            .add_enabled(i > 0, egui::Button::new("Up").small())
+                            .on_hover_text("Apply this rule before the one above");
+                        up.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                i > 0,
+                                format!("Move rule {n} up"),
+                            )
+                        });
+                        if up.clicked() {
+                            raise = Some(i);
+                        }
+                        let x = ui
+                            .small_button("×")
+                            .on_hover_text(format!("Remove rule {n}"));
+                        x.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                true,
+                                format!("Remove rule {n}"),
+                            )
+                        });
+                        if x.clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                ui.end_row();
+            }
+        });
+    if let Some(i) = raise {
+        w.rules.swap(i - 1, i);
+    }
+    if let Some(i) = remove {
+        w.rules.remove(i);
+    }
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(w.rules.len() < MAX_RULES, egui::Button::new("Add Rule"))
+            .on_hover_text("Another find and replace, applied after the ones above")
+            .clicked()
+        {
+            w.rules.push(RuleRow::default());
+        }
+        if several {
+            ui.label(
+                RichText::new("Each line goes through the rules in order: a rule sees the text the ones above made.")
+                    .weak()
+                    .small(),
+            );
+        }
+    });
+    ui.add_space(2.0);
 }
 
 fn summary_line(ui: &mut Ui, w: &ReplaceWindow) {

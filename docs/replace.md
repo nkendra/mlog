@@ -12,6 +12,11 @@ and isn't offered while the file is followed.
   `$$` for a dollar sign. In the other modes the text goes in as it is.
 - Each line is changed on its own, every match in it, like `sed -E 's/…/…/g'`. A pattern
   never matches across lines, and `^` and `$` are the start and end of a line.
+- **Add Rule** adds another find and replace, up to 20. Each line goes through the rules in
+  order, like `sed -e … -e …`, so a rule sees the text the rules above it made. **Up** moves
+  a rule earlier and **×** removes it. Rules with nothing to find are skipped, and an invalid
+  pattern is reported with its rule's number. On the command line, each `--rule PAT REP`
+  adds one after PATTERN and REPLACEMENT.
 - **Redact** replaces IP addresses, emails, MAC addresses or tokens (32 or more hex or base64
   characters, mixing letters and digits) with pseudonyms such as `<ip-1>`. The same value
   gets the same pseudonym throughout the file. They are numbered in file order, so the same
@@ -47,6 +52,7 @@ beyond ASCII won't match them.
 ```sh
 mlog replace app.log 'Connection ([0-9]+) opened' 'conn $1 up'       # writes app.replaced.log
 mlog replace app.log 'user' 'U' -F -i --dry-run --show 5               # count, show five changes
+mlog replace app.log 'WARN' 'warn' --rule 'user=[a-z]+' 'user=*'        # two rules, in that order
 mlog replace app.log --redact ip,email -o app.shared.log               # redact only
 mlog replace hosts.csv 'east' 'west' --column region                   # one column of a table
 mlog replace app.log 'secret=[^ ]+' 'secret=***' --in-place            # change the file itself
