@@ -10,7 +10,7 @@ use eframe::egui::{self, Id, Key, RichText, Ui};
 use mlog_core::document::{Notifier, Snapshot};
 use mlog_core::highlight::{Highlighters, Rule};
 use mlog_core::objects::{IndexJob, ObjectIndex, PathQuery, Rules};
-use mlog_core::pack::{Pack, XmlRules};
+use mlog_core::pack::Pack;
 
 use crate::format;
 
@@ -28,6 +28,8 @@ pub struct ObjectsState {
     pub xml_like: bool,
     /// The rules to index with, once indexing is wanted.
     rules: Option<Rules>,
+    /// Indexing with generic rules was asked for; they're chosen from the file's start.
+    generic: bool,
     job: Option<IndexJob>,
     pub index: Option<Arc<ObjectIndex>>,
     pub error: Option<String>,
@@ -108,12 +110,12 @@ impl ObjectsState {
 
     /// True if the file looks like XML and has no rules yet.
     pub fn can_index(&self) -> bool {
-        self.xml_like && self.rules.is_none()
+        self.xml_like && self.rules.is_none() && !self.generic
     }
 
     /// Index with generic rules (no pack).
     pub fn index_generic(&mut self) {
-        self.rules = Some(Rules::new(&XmlRules::default()));
+        self.generic = true;
         self.error = None;
     }
 
@@ -121,6 +123,11 @@ impl ObjectsState {
     /// is faster on a disk), and collects the result.
     pub fn update(&mut self, path: &Path, lines_done: bool, notifier: &Notifier) {
         self.checks.update();
+        if self.generic && self.rules.is_none() {
+            // A small read of the file's start, once.
+            let xml = mlog_core::objects::generic_rules_for(path).unwrap_or_default();
+            self.rules = Some(Rules::new(&xml));
+        }
         if let Some(job) = &self.job
             && let Some(result) = job.take()
         {
@@ -689,7 +696,7 @@ pub fn find_window(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mlog_core::pack::ReferenceRule;
+    use mlog_core::pack::{ReferenceRule, XmlRules};
 
     #[test]
     fn long_paths_lose_parts_on_the_left() {

@@ -115,8 +115,14 @@ window says so when that happens.
 ## Object tables
 
 Once an XML file's objects are indexed, View > Object Table shows one class's objects as rows:
-the class of the object at the cursor, or another one from the Class menu (it lists every
-class with its count, and has a search box).
+the class of the object at the cursor (or of the next object, when the cursor isn't in one),
+or another one from the Class menu (it lists every class with its count, and has a search
+box).
+
+Flat XML works too: a file of records with no ids, such as an XML log of `<event>` elements
+or an export of `<row>` elements. Index objects finds the repeated element and names each
+record by its position (`event=1`, `event=2`, …); see [packs.md](packs.md). A pack can name
+the record elements with `element`.
 
 - The first column is the object's path. The others are its attributes: those in its start
   tag, and the values of elements under it that hold only text, named by their path below the

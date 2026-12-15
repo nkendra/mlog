@@ -116,7 +116,8 @@ Column Statistics… counts its values: empty, different, minimum and maximum, a
 common ones (see [docs/tables.md](docs/tables.md)). Search, marks and Go to Line work as in the text view, and
 Text View goes back to the same line. For an indexed XML file, View > Object Table shows one
 class's objects the same way: their paths and attributes as columns, filtered and sorted
-over the whole class.
+over the whole class. XML without ids, such as an XML log of `<event>` elements, gets one row
+per repeated element.
 
 ## Find and replace
 

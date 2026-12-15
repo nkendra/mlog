@@ -113,14 +113,20 @@ pub struct ObjectRules {
 #[serde(deny_unknown_fields)]
 pub struct MatchRule {
     /// Elements with any of these attributes. A single name is also accepted.
-    #[serde(deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_many")]
     pub has_attribute: Vec<String>,
+    /// Elements with these local names, with or without such an attribute: records such as
+    /// each `<event>` of a log. One without an id is named by its position among its parent
+    /// object's objects of its class, from 1.
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub element: Vec<String>,
 }
 
 impl Default for MatchRule {
     fn default() -> Self {
         MatchRule {
             has_attribute: vec!["id".into(), "name".into()],
+            element: Vec::new(),
         }
     }
 }
@@ -398,8 +404,9 @@ impl Pack {
                 .map_err(|e| format!("detect.content isn't a valid regex: {e}"))?;
         }
         if let Some(xml) = &self.xml {
-            if xml.objects.matches.has_attribute.is_empty() {
-                return Err("xml.objects.match.has_attribute is empty".into());
+            let m = &xml.objects.matches;
+            if m.has_attribute.is_empty() && m.element.is_empty() {
+                return Err("xml.objects.match needs has_attribute or element".into());
             }
             if !xml.path.format.contains("{id}") && !xml.path.format.contains("{class}") {
                 return Err("xml.path.format needs {class} or {id}".into());

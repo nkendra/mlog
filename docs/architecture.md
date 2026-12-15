@@ -142,7 +142,9 @@ Dependencies point one way: `mlog` → `mlog-ai` → `mlog-core`. Nothing depend
   - newline, for logs (LF and CRLF);
   - CSV, using the `csv-core` state machine so quoted newlines work. This scan is sequential,
     because quote state makes blind parallel splitting ambiguous;
-  - flat XML element, one record per repeated element.
+  - flat XML element, one record per repeated element. Done through the object index (D26):
+    the record element is an object named by its position, so object tables, statistics and
+    Claude's table tools read flat files too.
 - **Encodings.** UTF-8 and ASCII-compatible encodings (Latin-1, Windows-1252) first. UTF-16
   later: detect the BOM, scan for two-byte newlines, and transcode chunks for search.
 
@@ -690,6 +692,7 @@ possible without a rewrite:
 | D23 | Find Objects in its own window listing paths, not in the filtered view. | The filtered view lists lines; object results are best read as paths. Find References does fill the filtered view, as a text search. |
 | D24 | Findings reach the GUI through an append-only store the GUI polls, not a live endpoint. | `mlog mcp` runs in Claude Code's process tree, separate from the GUI. A shared file works whether or not the GUI is running, and polling one `stat` a second costs nothing. |
 | D25 | Checks resolve references with a sorted table of path hashes kept next to the object index (12 bytes per object, a 2^16-entry fan-out header), built on the first run. | A whole-file reference check looks up millions of paths; at 60 ms each (D21) that would take days. The table is built in one pass and a sort in 256 parts on disk, so memory stays small, and a lookup is one small read. |
+| D26 | Flat XML records go in the object index, as objects named by their position, not in a separate record index. | The object index already scans tags in one fast pass, keeps a record's start and end, and feeds object tables, statistics, Find Objects and the MCP tools. A line-based record index would break on records that share a line. Without a pack, the record element is guessed from the file's first 256 KiB, only when no element there has an id. |
 
 ## 14. Dependencies
 

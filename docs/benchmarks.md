@@ -385,6 +385,19 @@ On the CSV, the counts per value of `region` and `status`, the empty `comment` v
 5,000 sites and the 100,000 values of `value_b` with its commonest counts all match Python's
 `csv` module (41 s). Estimates for columns of unique values came within 2% of the true count.
 
+## Flat XML records (2026-12-15)
+
+A generated 1 GiB XML log (each line of the generated log as `<event time level>` with
+`<component>` and `<message>`; 5,463,632 events), generic rules, release build, file in the
+page cache.
+
+| Step | Time |
+|---|---|
+| Object index (the record element found from the first 256 KiB) | 1.4 s, 160 MiB on disk |
+| `level = ERROR and component = db` over every event (6,531 rows, as awk counts) | 2.3 s |
+| sort the 6,531 by `time` | 0.03 s |
+| `--stats level,component` | 2.5 s |
+
 ## M12 find and replace (2026-12-15)
 
 `mlog replace` (release build) on a generated 10 GiB log (97M lines), in the page cache.

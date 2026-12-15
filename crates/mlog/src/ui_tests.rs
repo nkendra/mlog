@@ -1673,6 +1673,86 @@ fn table_column_statistics() {
     harness.get_by_label_contains("rows that pass the filter");
 }
 
+/// An XML log with no ids: generic indexing takes its repeated element as records, which the
+/// object table shows with their attributes and child text as columns.
+#[test]
+fn flat_xml_records_in_the_object_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.xml");
+    let mut text = String::from("<?xml version=\"1.0\"?>\n<events>\n");
+    for i in 0..500 {
+        let level = ["INFO", "INFO", "WARN", "ERROR"][i % 4];
+        text.push_str(&format!(
+            "  <event time=\"2026-01-01T00:{:02}:{:02}Z\" level=\"{level}\">\n    \
+             <source>worker-{}</source>\n    <message>job {i} done</message>\n  </event>\n",
+            i / 60,
+            i % 60,
+            i % 7
+        ));
+    }
+    text.push_str("</events>\n");
+    std::fs::write(&path, &text).unwrap();
+    let mut harness = harness_with(vec![path.clone()], Store::in_dir(config.path()));
+    settle(&mut harness);
+    harness.get_by_label("Index objects").click();
+    settle_objects(&mut harness);
+    let index = harness.state().tabs()[0]
+        .objects
+        .as_ref()
+        .unwrap()
+        .index
+        .clone()
+        .unwrap();
+    assert_eq!(index.len(), 500);
+    assert_eq!(index.path(499).unwrap(), "event=500");
+
+    // From the first line, which no record holds, the table shows the next one's class.
+    harness.get_by_label("View").click();
+    harness.run_steps(2);
+    harness.get_by_label("Object Table").click();
+    let ready = |app: &MlogApp| {
+        app.tabs()[0]
+            .object_table
+            .as_ref()
+            .is_some_and(|t| t.ready() && t.busy().is_none())
+    };
+    step_until(&mut harness, "the object table", ready);
+    harness.run_steps(3);
+    let t = harness.state().tabs()[0].object_table.as_ref().unwrap();
+    assert_eq!(t.class_name(), Some("event"));
+    assert_eq!(t.total_rows(), 500);
+    assert_eq!(t.view.cursor, Some(0));
+    assert_eq!(t.columns, ["path", "time", "level", "source", "message"]);
+    let row = crate::table_view::TableSource::rows(&t.source().unwrap(), 2, 1);
+    assert_eq!(
+        row[0].cells,
+        [
+            "event=3",
+            "2026-01-01T00:00:02Z",
+            "WARN",
+            "worker-2",
+            "job 2 done"
+        ]
+    );
+    screenshot(&mut harness, "flat-xml-table");
+
+    // Filters work as on any table.
+    harness.state_mut().tabs_mut()[0]
+        .object_table
+        .as_mut()
+        .unwrap()
+        .query
+        .filter_text = "level = ERROR and source = worker-3".into();
+    harness.run_steps(2);
+    harness.get_by_label("Apply").click();
+    harness.run_steps(2);
+    step_until(&mut harness, "the filter", ready);
+    let want = (0..500).filter(|i| i % 4 == 3 && i % 7 == 3).count() as u64;
+    let t = harness.state().tabs()[0].object_table.as_ref().unwrap();
+    assert_eq!(t.row_count(), want);
+}
+
 /// An XML file's objects as a table: the class at the cursor, filters and sorting over its
 /// objects, the cursor kept in step with the text view, and another class picked.
 #[test]

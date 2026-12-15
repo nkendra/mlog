@@ -13,7 +13,7 @@ use mlog_core::document::{Document, DocumentOptions};
 use mlog_core::gzip;
 use mlog_core::index::{self, Extended, RecordIndex};
 use mlog_core::objects::{self, ObjectIndex, PathQuery, Rules};
-use mlog_core::pack::{self, Pack, XmlRules};
+use mlog_core::pack::{self, Pack};
 use mlog_core::search;
 use mlog_core::source::Source;
 
@@ -725,16 +725,25 @@ fn gunzip(gz: &Path, out: Option<PathBuf>, force: bool) -> io::Result<()> {
 /// The XML rules for a file: from `--pack`, or the pack that detects it, or generic rules.
 fn rules_for(path: &Path, pack_dir: Option<PathBuf>) -> io::Result<(Rules, String)> {
     let pack = pack_for(path, pack_dir)?;
-    Ok(rules_of(pack.as_ref()))
+    Ok(rules_of(pack.as_ref(), path))
 }
 
-fn rules_of(pack: Option<&Pack>) -> (Rules, String) {
+/// The pack's rules, or generic ones for `path` (which may take a repeated element as the
+/// objects; see `objects::generic_rules`).
+fn rules_of(pack: Option<&Pack>, path: &Path) -> (Rules, String) {
     match pack {
         Some(p) if p.xml.is_some() => {
             let title = format!("pack {}", p.id);
             (Rules::new(p.xml.as_ref().unwrap()), title)
         }
-        _ => (Rules::new(&XmlRules::default()), "generic rules".into()),
+        _ => {
+            let xml = mlog_core::objects::generic_rules_for(path).unwrap_or_default();
+            let title = match xml.objects.matches.element.first() {
+                Some(e) => format!("generic rules, with each <{e}> as a record"),
+                None => "generic rules".into(),
+            };
+            (Rules::new(&xml), title)
+        }
     }
 }
 
@@ -848,7 +857,7 @@ fn open_index(path: &Path, rules: &Rules, cache: &Path) -> io::Result<ObjectInde
 fn check_cmd(path: &Path, pack_dir: Option<PathBuf>, examples: usize) -> io::Result<()> {
     open_plain(path)?;
     let pack = pack_for(path, pack_dir)?;
-    let (rules, rules_name) = rules_of(pack.as_ref());
+    let (rules, rules_name) = rules_of(pack.as_ref(), path);
     let cache = Store::default_location().objects_cache();
     let index = open_index(path, &rules, &cache)?;
     let checks = pack.as_ref().map_or(&[][..], |p| p.checks.as_slice());
@@ -1433,7 +1442,7 @@ fn object_table_cmd(
     }
     open_plain(path)?;
     let pack = pack_for(path, pack_dir)?;
-    let (rules, rules_name) = rules_of(pack.as_ref());
+    let (rules, rules_name) = rules_of(pack.as_ref(), path);
     let cache = Store::default_location().objects_cache();
     let index = open_index(path, &rules, &cache)?;
     let number = index.class_number(class).ok_or_else(|| {

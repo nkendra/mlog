@@ -504,7 +504,12 @@ pub fn detail(ui: &mut Ui, t: &ObjectTableView) {
     );
 }
 
-/// The class of the innermost object at `offset`: the one to start with.
+/// The class of the innermost object at `offset`, or of the next object: the one to start with.
 pub fn class_at(index: &ObjectIndex, offset: u64) -> Option<u16> {
-    index.at_offset(offset).ok().flatten().map(|o| o.class)
+    if let Some(o) = index.at_offset(offset).ok().flatten() {
+        return Some(o.class);
+    }
+    // Outside every object (such as the file's first lines): the next object's class.
+    let next = index.first_at_or_after(offset).ok()?;
+    index.get(next).ok().map(|o| o.class)
 }

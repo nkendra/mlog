@@ -57,6 +57,8 @@ pub struct Rules {
     pub xml: XmlRules,
     match_attrs: Vec<Vec<u8>>,
     id_attrs: Vec<Vec<u8>>,
+    /// Local names of elements that are objects whatever their attributes.
+    elements: Vec<Vec<u8>>,
     overrides: Vec<Override>,
 }
 
@@ -98,6 +100,7 @@ impl Rules {
             xml: xml.clone(),
             match_attrs,
             id_attrs,
+            elements: bytes(&xml.objects.matches.element),
             overrides,
         }
     }
@@ -342,6 +345,7 @@ pub fn build(
         classes: Vec::new(),
         class_ids: HashMap::new(),
         stack: Vec::with_capacity(64),
+        positions: vec![(NONE, Vec::new())],
         capture: Vec::new(),
         capturing: false,
         xml_errors: Vec::new(),
@@ -404,6 +408,9 @@ struct Builder<'a> {
     classes: Vec<String>,
     class_ids: HashMap<Vec<u8>, u16>,
     stack: Vec<Frame>,
+    /// With `element` rules: for each open object, innermost last (after the file's top level
+    /// as `NONE`), the last position given to an object of each class directly below it.
+    positions: Vec<(u32, Vec<(u16, u32)>)>,
     capture: Vec<u8>,
     capturing: bool,
     xml_errors: Vec<XmlError>,
@@ -604,10 +611,14 @@ impl Builder<'_> {
                 frame.ov_depth = p.ov_depth + 1;
             }
         }
-        // An object?
-        if !attrs.is_empty()
-            && let Some(id) = object_id(attrs, &self.rules.match_attrs, &self.rules.id_attrs)
-        {
+        // An object? One with an id attribute, or a named element.
+        let id = if attrs.is_empty() {
+            None
+        } else {
+            object_id(attrs, &self.rules.match_attrs, &self.rules.id_attrs)
+        };
+        let named = id.is_none() && self.rules.elements.iter().any(|e| e == name);
+        if id.is_some() || named {
             let index = self.count;
             let depth = if frame.owner == NONE {
                 0
@@ -615,7 +626,10 @@ impl Builder<'_> {
                 frame.owner_depth.saturating_add(1)
             };
             let class = self.intern(name);
-            let id = unescape(&id);
+            let id = match id {
+                Some(id) => unescape(&id),
+                None => self.position(class).to_string().into_bytes(),
+            };
             let id_len = id.len().min(u16::MAX as usize);
             self.ids.write_all(&id[..id_len])?;
             let object = Object {
@@ -643,6 +657,9 @@ impl Builder<'_> {
             frame.obj = index;
             frame.owner = index;
             frame.owner_depth = depth;
+            if !self.rules.elements.is_empty() && !self_closing {
+                self.positions.push((index, Vec::new()));
+            }
             if let Some(r) = self.rules.overrides.iter().position(|o| o.element == name) {
                 frame.ov_obj = index;
                 frame.ov_rule = r as u16;
@@ -716,8 +733,26 @@ impl Builder<'_> {
         }
         if frame.obj != NONE {
             self.patch(frame.obj, 5, &end.min(MAX_U40).to_le_bytes()[..5])?;
+            if self.positions.last().is_some_and(|(o, _)| *o == frame.obj) {
+                self.positions.pop();
+            }
         }
         Ok(())
+    }
+
+    /// The next position for an object of `class` in the innermost open object.
+    fn position(&mut self, class: u16) -> u32 {
+        let counts = &mut self.positions.last_mut().expect("the top level").1;
+        match counts.iter_mut().find(|(c, _)| *c == class) {
+            Some((_, n)) => {
+                *n += 1;
+                *n
+            }
+            None => {
+                counts.push((class, 1));
+                1
+            }
+        }
     }
 
     fn add_text(&mut self, text: &[u8]) {
@@ -830,6 +865,98 @@ fn local(name: &[u8]) -> &[u8] {
         Some(i) => &name[i + 1..],
         None => name,
     }
+}
+
+/// Rules for an XML file with no pack: elements with an `id` or `name` attribute are objects.
+/// When none of the elements in `sample` (the start of the file) has one, the element that
+/// repeats nearest the top, such as each `<event>` of a log or `<row>` of an export, is an
+/// object too, named by its position, so the file still has records for a table.
+pub fn generic_rules(sample: &[u8]) -> XmlRules {
+    let mut rules = XmlRules::default();
+    if let Some(element) = repeated_element(sample, &rules.objects.matches.has_attribute) {
+        rules.objects.matches.element = vec![element];
+    }
+    rules
+}
+
+/// [`generic_rules`] for the file at `path`, from its first 256 KiB.
+pub fn generic_rules_for(path: &Path) -> io::Result<XmlRules> {
+    let mut sample = vec![0u8; 256 << 10];
+    let mut file = File::open(path)?;
+    let n = read_full(&mut file, &mut sample)?;
+    sample.truncate(n);
+    Ok(generic_rules(&sample))
+}
+
+/// The local name of the element that repeats at the shallowest depth of `sample`, if no
+/// element there has one of `id_attrs`.
+fn repeated_element(sample: &[u8], id_attrs: &[String]) -> Option<String> {
+    // Start tags per (depth, local name).
+    let mut counts: HashMap<(usize, &[u8]), u32> = HashMap::new();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while let Some(lt) = memchr::memchr(b'<', &sample[i..]) {
+        let at = i + lt;
+        let rest = &sample[at..];
+        if rest.starts_with(b"<!--") {
+            let Some(e) = find(&rest[4..], b"-->") else {
+                break;
+            };
+            i = at + 4 + e + 3;
+            continue;
+        }
+        if rest.starts_with(b"<![CDATA[") {
+            let Some(e) = find(&rest[9..], b"]]>") else {
+                break;
+            };
+            i = at + 9 + e + 3;
+            continue;
+        }
+        if rest.starts_with(b"<?") || rest.starts_with(b"<!") {
+            i = at + 2;
+            continue;
+        }
+        let Some(end) = tag_end(rest) else { break };
+        let inner = &rest[1..end];
+        i = at + end + 1;
+        if inner.first() == Some(&b'/') {
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        let self_closing = inner.last() == Some(&b'/');
+        let inner = if self_closing {
+            &inner[..inner.len() - 1]
+        } else {
+            inner
+        };
+        let name_end = inner
+            .iter()
+            .position(|b| b.is_ascii_whitespace())
+            .unwrap_or(inner.len());
+        let name = local(&inner[..name_end]);
+        if name.is_empty() {
+            continue;
+        }
+        if Attributes(&inner[name_end..])
+            .any(|(n, _)| id_attrs.iter().any(|a| a.as_bytes() == local(n)))
+        {
+            return None;
+        }
+        *counts.entry((depth, name)).or_default() += 1;
+        if !self_closing {
+            depth += 1;
+        }
+    }
+    let shallowest = counts
+        .iter()
+        .filter(|(_, n)| **n >= 2)
+        .map(|((d, _), _)| *d)
+        .min()?;
+    counts
+        .iter()
+        .filter(|((d, _), _)| *d == shallowest)
+        .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.1.cmp(a.0.1)))
+        .map(|((_, name), _)| String::from_utf8_lossy(name).into_owned())
 }
 
 /// If the attributes include one of `match_attrs`, the value of the first of `id_attrs`
@@ -1921,6 +2048,74 @@ mod tests {
         big.push_str("<obj id=\"edge\" a='1'/></r>");
         let (_d, index) = build_doc(&big, &rules);
         assert_eq!(all_paths(&index), ["obj=edge"]);
+    }
+
+    #[test]
+    fn repeated_elements_become_records() {
+        let log = "<?xml version=\"1.0\"?>\n<log>\n  <!-- <fake id=\"x\"/> -->\n  \
+            <event level=\"INFO\" time=\"1\"><message>start</message></event>\n  \
+            <event level=\"ERROR\" time=\"2\"><message>disk full</message></event>\n  \
+            <batch>\n    <event level=\"INFO\" time=\"3\"/>\n    <event level=\"WARN\" time=\"4\"/>\n  </batch>\n  \
+            <event level=\"INFO\" time=\"5\"/>\n</log>\n";
+        let xml = generic_rules(log.as_bytes());
+        assert_eq!(xml.objects.matches.element, ["event"]);
+        let (_d, index) = build_doc(log, &Rules::new(&xml));
+        // Named by position; `batch` isn't an object, so its events count at the top level.
+        assert_eq!(
+            all_paths(&index),
+            ["event=1", "event=2", "event=3", "event=4", "event=5"]
+        );
+        let second = index.get(1).unwrap();
+        assert!(log[second.start as usize..].starts_with("<event level=\"ERROR\""));
+        assert!(log[..second.end as usize].ends_with("</event>"));
+
+        // Records below a container, and fragments with no root, prefixed names included.
+        let rows = "<export><header><made>today</made></header><rows>\
+                    <row><a>1</a></row><row><a>2</a></row></rows></export>";
+        assert_eq!(
+            generic_rules(rows.as_bytes()).objects.matches.element,
+            ["row"]
+        );
+        let fragment = "<l4:event logger=\"x\"/>\n<l4:event logger=\"y\"/>\n<l4:eve";
+        assert_eq!(
+            generic_rules(fragment.as_bytes()).objects.matches.element,
+            ["event"]
+        );
+        // Ids anywhere in the sample: the usual rules, no records.
+        let with_ids = "<r><row/><row/><item id=\"a\"/></r>";
+        assert!(
+            generic_rules(with_ids.as_bytes())
+                .objects
+                .matches
+                .element
+                .is_empty()
+        );
+        assert!(
+            generic_rules(b"<single/>")
+                .objects
+                .matches
+                .element
+                .is_empty()
+        );
+
+        // With an id-named object around them, positions start again below it.
+        let mut xml = XmlRules::default();
+        xml.objects.matches.element = vec!["event".into()];
+        let nested = "<r><group id=\"g1\"><event/><event id=\"named\"/><event/></group>\
+                      <group id=\"g2\"><event/></group><event/></r>";
+        let (_d, index) = build_doc(nested, &Rules::new(&xml));
+        assert_eq!(
+            all_paths(&index),
+            [
+                "group=g1",
+                "group=g1,event=1",
+                "group=g1,event=named",
+                "group=g1,event=2",
+                "group=g2",
+                "group=g2,event=1",
+                "event=1",
+            ]
+        );
     }
 
     #[test]

@@ -298,6 +298,15 @@ added up in file order as they finish, so results don't depend on thread timing.
 CSV, one column takes about 1 s and all 12 take 5.5 s; the counts match Python's `csv` module.
 On the real export, every attribute of a class of tens of thousands of objects takes 1.2 s.
 
+**2026-12-15, flat XML records (M9's last item).** XML without ids, such as an XML log of
+`<event>` elements, now has records: a pack's `match.element` names the record elements, and
+without a pack the element that repeats nearest the top of the file's first 256 KiB is taken
+when no element there has an id. Records are objects named by position (`event=1`), so the
+object table, column statistics and Claude's `query_table` and `table_stats` work on them
+(D26). The object table now starts with the next object's class when the cursor isn't in an
+object. A 1 GB XML log of 5.5M events indexes in 1.4 s; a filter over every event takes 2.3 s,
+and its count matches awk's over the source lines.
+
 ## Risks
 
 | Risk | Mitigation |

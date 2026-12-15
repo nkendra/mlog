@@ -53,7 +53,7 @@ extensions = ["xml", "xml.gz"]    # file name endings, case ignored; empty means
 content = '<inventory xmlns="urn:example:inventory"'   # a regex over the first 64 KiB
 
 [xml.objects]
-match = { has_attribute = "id" }  # or a list: ["id", "name"]
+match = { has_attribute = "id" }  # or a list: ["id", "name"]; element = ["event"] for records
 class = { from = "element_name" } # the element's name, without its namespace prefix
 id = { from = "attribute", name = "id" }   # the first of these attributes it has
 
@@ -82,8 +82,15 @@ rules at all is never chosen for a file, but others can extend it.
 
 ### Objects
 
-- **Which elements.** An element is an object if it has any of the `has_attribute` attributes.
-  Without a pack, or a pack without `[xml]`, the default is `["id", "name"]`.
+- **Which elements.** An element is an object if it has any of the `has_attribute` attributes,
+  or if its local name is in `element` (records such as each `<event>` of a log, which have no
+  id). An `element` object with no id attribute is named by its position among the objects of
+  its class directly below its parent object (or at the top of the file): `event=1`,
+  `event=2`, and so on. Give `has_attribute`, `element` or both.
+- **Without a pack** (or a pack without `[xml]`), elements with an `id` or `name` attribute are
+  objects. If the first 256 KiB of the file has no such attribute, the element that repeats
+  nearest the top (each `<row>` of an export, each `<event>` of a log, even without a root
+  element) becomes `element`, so the file still has records for a table.
 - **Class.** The element's local name (`xn:MeContext` gives `MeContext`), unless a class
   override applies.
 - **Id.** The value of the first `id.name` attribute the element has; the default is the

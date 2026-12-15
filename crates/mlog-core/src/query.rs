@@ -26,7 +26,7 @@ use crate::gzip;
 use crate::lineset::LineSet;
 use crate::object_table::{self, ObjectTable};
 use crate::objects::{self, Object, ObjectIndex, PathQuery, Progress, Rules};
-use crate::pack::{self, Pack, Packs, XmlRules};
+use crate::pack::{self, Pack, Packs};
 use crate::redact::{RedactSettings, Redactor};
 use crate::search::{MatchSet, Matcher, Mode, Query, Session};
 use crate::table::{self, ScanProgress};
@@ -847,7 +847,9 @@ impl Workspace {
         }
         let rules = match f.pack.as_ref().and_then(|p| p.xml.as_ref()) {
             Some(xml) => Rules::new(xml),
-            None if f.xml_like => Rules::new(&XmlRules::default()),
+            None if f.xml_like => {
+                Rules::new(&objects::generic_rules_for(&f.path).unwrap_or_default())
+            }
             None => {
                 return Err(format!(
                     "{} isn't XML, so it has no objects",
@@ -2419,6 +2421,48 @@ mod tests {
         let info = ws.file_info(p).unwrap();
         assert_eq!(info.objects, Some(16));
         assert!(info.xml);
+    }
+
+    #[test]
+    fn flat_xml_records_as_a_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.xml");
+        let mut xml = String::from("<?xml version=\"1.0\"?>\n<events>\n");
+        for i in 0..40 {
+            let level = if i % 8 == 3 { "ERROR" } else { "INFO" };
+            xml.push_str(&format!(
+                "  <event level=\"{level}\" seq=\"{i}\">\n    <message>step {i}</message>\n  </event>\n"
+            ));
+        }
+        xml.push_str("</events>\n");
+        std::fs::write(&path, &xml).unwrap();
+        let ws = workspace(dir.path(), Packs::default());
+        let p = path.to_str().unwrap();
+        let page = ws
+            .query_table(
+                p,
+                Some("event"),
+                "level = ERROR",
+                Some("seq"),
+                true,
+                &[],
+                0,
+                10,
+            )
+            .unwrap();
+        assert_eq!((page.total, page.matching), (40, 5));
+        assert_eq!(page.columns, ["line", "path", "level", "seq", "message"]);
+        assert_eq!(
+            serde_json::json!(page.rows[0]),
+            serde_json::json!([108, "event=36", "ERROR", "35", "step 35"])
+        );
+        let stats = ws
+            .table_stats(p, Some("event"), "", &["level".into()], 5)
+            .unwrap();
+        assert_eq!(
+            stats.columns[0].stats.top,
+            vec![("INFO".to_string(), 35), ("ERROR".to_string(), 5)]
+        );
     }
 
     #[test]
