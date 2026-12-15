@@ -250,6 +250,14 @@ some fields over several lines), records take 0.18 s once the lines are indexed.
 the row numbers at every sampled point, and Python's `csv` module counts the same rows. **Left
 for M9:** filters (a regex over the row, column predicates), sorting, and XML object tables.
 
+**2026-12-15, M9 part 2: filters and sorting.** One filter language for the Filter box and
+`mlog table --where` (and Claude later), described in `docs/tables.md`. A filter is a parallel
+pass that reuses the record index: 0.7 s for a 2 GiB CSV (21.5M rows). Its counts match
+Python's `csv` module exactly. Sorting handles up to 10M rows, numerically when every value is
+a number, and keeps the cursor on its row; 4.3M rows sort in 0.6 s. Clicking a header sorts.
+The header menu sorts, and filters to or excludes the current value. **Left for M9:** XML
+object tables.
+
 ## Risks
 
 | Risk | Mitigation |

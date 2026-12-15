@@ -166,7 +166,7 @@ impl Tab {
             }
         }
         if let Some(t) = &mut self.table {
-            t.update(&snapshot, indexing, &self.notifier);
+            t.update(&snapshot, indexing);
         }
         if let Some(objects) = &mut self.objects
             && let Some(doc) = &self.doc
@@ -215,7 +215,7 @@ impl Tab {
         if !self.table_checked {
             self.table_checked = true;
             if let Some(dialect) = mlog_core::table::opens_as_table(&self.path, &sample) {
-                self.table = Some(CsvTable::new(dialect));
+                self.table = Some(CsvTable::new(dialect, self.notifier.clone()));
             }
         }
         let pack = packs.for_file(&self.path, &sample).cloned().map(Arc::new);
@@ -236,7 +236,10 @@ impl Tab {
             .unwrap_or(0);
         sample.truncate(n);
         let hint = mlog_core::table::delimiter_for_name(&self.path);
-        let mut table = CsvTable::new(mlog_core::table::sniff(&sample, hint));
+        let mut table = CsvTable::new(
+            mlog_core::table::sniff(&sample, hint),
+            self.notifier.clone(),
+        );
         // Follow the text view's cursor, or its first line on screen.
         if self.main.cursor.is_none() {
             self.main.cursor = Some(self.main.viewport.first_row());
@@ -530,9 +533,15 @@ impl Tab {
                 (index.len(), index.scanned_to())
             };
             match self.table.as_ref().filter(|t| t.records().is_some()) {
+                Some(t) if t.filtered() => parts.push(format!(
+                    "{} of {} rows, {} lines",
+                    format::count(t.row_count()),
+                    format::count(t.total_rows()),
+                    format::count(lines)
+                )),
                 Some(t) => parts.push(format!(
                     "{} rows, {} lines",
-                    format::count(t.row_count()),
+                    format::count(t.total_rows()),
                     format::count(lines)
                 )),
                 None => parts.push(format!("{} lines", format::count(lines))),

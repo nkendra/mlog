@@ -339,7 +339,8 @@ through a `Notifier` callback (`Box<dyn Fn() + Send + Sync>`), which the GUI wir
 - **Table view** (`table_view`, over a `TableSource`):
   - only the rows on screen are read and painted, on the text view's `Viewport`, so tables of
     any length scroll alike;
-  - a pinned header row; column widths from the 90th percentile of the first 1,000 rows;
+  - a pinned header row; column widths from the 90th percentile of the first 1,000 and last
+    200 rows, widened to fit short values whole;
     drag a header edge to resize; the header's context menu hides, moves and fits a column,
     and the toolbar's Columns menu shows and hides them;
   - cells cut with "…" (newlines inside shown as ¶), numbers right-aligned, a row-number
@@ -348,10 +349,20 @@ through a `Notifier` callback (`Box<dyn Fn() + Send + Sync>`), which the GUI wir
   - the text view's cursor line is the shared position: the table follows it when searches,
     marks, findings or Go to Line move it, and sets it when the user moves, so marks, the
     filtered view and Text View agree with the table.
-- **Filters.** A regex over the whole row, or column predicates (`=`, `!=`, contains, regex,
-  numeric `<` and `>`), combined with AND or OR.
-- **Sorting.** The filtered set is sorted in memory up to a limit (10M rows to start), with a
-  warning above it.
+- **Filters** (`mlog_core::table_query`). A small language, shared by the Filter box,
+  `mlog table --where` and (later) Claude: column predicates (`=`, `!=`, `<`, `<=`, `>`, `>=`,
+  `contains`, `~`, `!~`), text to find in the row, `and`, `or`, `not` and parentheses
+  (`docs/tables.md`). A filter is a parallel pass over the file in 16 MiB parts cut at record
+  starts. Fields are located without copying, and only the compared ones are unquoted. The
+  matches are a `LineSet` of record numbers. A filter over 2 GiB (21.5M rows) takes about
+  0.7 s.
+- **Sorting.** Up to 10M rows. A first pass reads the column as numbers; at the first value
+  that isn't one, a second reads text keys (64 bytes, ASCII-lowercased) into one arena. The
+  result is a permutation of `u32` positions in the shown rows, sorted on several threads
+  (chunks, then pairwise merges). Empty values sort last, and ties keep file order. About
+  12 bytes a row plus the keys; 4.3M rows sort in 0.6 s. A `RowOrder` (the rows, plus the
+  permutation) maps view rows to records and back, so the cursor follows its row through
+  filters and sorts.
 - **XML object tables.** Every object of one class as a row, with its attributes as columns.
 - **DuckDB.** Not part of mlog. It may become a plugin later, if that turns out to be feasible.
 

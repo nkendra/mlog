@@ -120,6 +120,15 @@ pub enum Command {
         /// The first record names the columns.
         #[arg(long)]
         header: bool,
+        /// Only rows that pass this filter, such as 'status = DOWN and value > 500'.
+        #[arg(long = "where", short = 'w', value_name = "FILTER")]
+        filter: Option<String>,
+        /// Sort by this column (a name, or #N).
+        #[arg(long, value_name = "COLUMN")]
+        sort: Option<String>,
+        /// Sort in descending order.
+        #[arg(long, requires = "sort")]
+        desc: bool,
     },
     /// Packs: list the ones mlog finds, or check one.
     Packs {
@@ -226,7 +235,22 @@ pub fn run(command: Command) -> ExitCode {
             delimiter,
             no_header,
             header,
-        } => table_cmd(&file, first, count, delimiter.as_deref(), no_header, header),
+            filter,
+            sort,
+            desc,
+        } => table_cmd(
+            &file,
+            TableArgs {
+                first,
+                count,
+                delimiter,
+                no_header,
+                header,
+                filter,
+                sort,
+                desc,
+            },
+        ),
         Command::Search {
             file,
             pattern,
@@ -1243,16 +1267,30 @@ fn parse_delimiter(text: &str) -> io::Result<u8> {
     })
 }
 
-fn table_cmd(
-    path: &Path,
+struct TableArgs {
     first: u64,
     count: u64,
-    delimiter: Option<&str>,
+    delimiter: Option<String>,
     no_header: bool,
     header: bool,
-) -> io::Result<()> {
+    filter: Option<String>,
+    sort: Option<String>,
+    desc: bool,
+}
+
+fn table_cmd(path: &Path, args: TableArgs) -> io::Result<()> {
     use mlog_core::document::{Document, DocumentOptions};
     use mlog_core::table;
+    use mlog_core::table_query::{self, Filter, RowOrder, Rows, SortKey};
+    let TableArgs {
+        first,
+        count,
+        delimiter,
+        no_header,
+        header,
+        ..
+    } = args;
+    let delimiter = delimiter.as_deref();
     if first == 0 {
         return Err(io::Error::other("rows count from 1"));
     }
@@ -1330,21 +1368,78 @@ fn table_cmd(
             one
         }
     };
+    let names: Vec<String> = if dialect.header {
+        table::read_rows(&snapshot, &records, &dialect, 0, 1, 64 * 1024)?
+            .pop()
+            .map(|r| r.fields)
+            .unwrap_or_default()
+    } else {
+        let n = table::read_rows(&snapshot, &records, &dialect, 0, 1, 64 * 1024)?
+            .pop()
+            .map_or(0, |r| r.fields.len());
+        (1..=n).map(|i| i.to_string()).collect()
+    };
     if dialect.header {
-        let names = table::read_rows(&snapshot, &records, &dialect, 0, 1, 64 * 1024)?;
-        if let Some(h) = names.first() {
-            let names: Vec<String> = h.fields.iter().map(|f| cell(f)).collect();
-            writeln!(out, "columns:  {}", names.join(" | "))?;
-        }
+        let shown: Vec<String> = names.iter().map(|f| cell(f)).collect();
+        writeln!(out, "columns:  {}", shown.join(" | "))?;
     }
-    for row in table::read_rows(
-        &snapshot,
-        &records,
-        &dialect,
-        first - 1 + skip,
-        count,
-        64 * 1024,
-    )? {
+    let (progress, cancel) = (table::ScanProgress::default(), AtomicBool::new(false));
+    let mut order = RowOrder::new(Rows::All {
+        first: skip.min(records.len()),
+        end: records.len(),
+    });
+    if let Some(text) = &args.filter {
+        let f = Filter::parse(text, &names).map_err(io::Error::other)?;
+        let started = Instant::now();
+        let set = table_query::filter(&snapshot, &records, &dialect, &f, &progress, &cancel)?;
+        writeln!(
+            out,
+            "matching: {} rows in {:.2} s",
+            format::count(set.len()),
+            started.elapsed().as_secs_f64()
+        )?;
+        order = RowOrder::new(Rows::Matching(std::sync::Arc::new(set)));
+    }
+    if let Some(name) = &args.sort {
+        let column = table_query::column(&names, name).map_err(io::Error::other)?;
+        let key = SortKey {
+            column,
+            descending: args.desc,
+        };
+        let started = Instant::now();
+        let sorted = table_query::sort(
+            &snapshot,
+            &records,
+            &dialect,
+            &order.rows,
+            key,
+            &progress,
+            &cancel,
+        )?;
+        writeln!(
+            out,
+            "sorted:   by {}{} in {:.2} s",
+            names[column],
+            if args.desc { ", descending" } else { "" },
+            started.elapsed().as_secs_f64()
+        )?;
+        order.sorted = Some((key, std::sync::Arc::new(sorted)));
+    }
+    let mut shown = Vec::new();
+    for row in (first - 1)..(first - 1 + count) {
+        let Some(record) = order.record(row) else {
+            break;
+        };
+        shown.extend(table::read_rows(
+            &snapshot,
+            &records,
+            &dialect,
+            record,
+            1,
+            64 * 1024,
+        )?);
+    }
+    for row in shown {
         let fields: Vec<String> = row.fields.iter().map(|f| cell(f)).collect();
         writeln!(
             out,

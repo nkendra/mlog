@@ -328,6 +328,20 @@ it. The target was 100,000 rows in under a second.
 Records agree with Python's `csv` module (21,470,722 rows) and with the generator's ids at
 every sampled row.
 
+Filters and sorts (`mlog table FILE --where … --sort …`) on the same 2 GiB file:
+
+| Step | Rows in | Rows out | Time |
+|---|---|---|---|
+| `status = DOWN and value_a > 990` | 21.5M | 42,521 | 0.70 s |
+| `status = DOWN` | 21.5M | 4.29M | 0.89 s |
+| regex over the row, `SITE00[0-4]2` | 21.5M | 21,230 | 0.77 s |
+| sort by `value_a` (numbers), descending | 4.29M | 4.29M | 0.59 s |
+| sort by `comment` (text) | 4.29M | 4.29M | 0.83 s |
+
+The filter counts match Python's `csv` module exactly. A sort is one or two passes over the
+file (numbers first, text if a value isn't a number) plus a parallel sort of `u32`
+positions.
+
 ## Reproducing
 
 ```sh

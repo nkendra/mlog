@@ -8,6 +8,7 @@ use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke,
     TextFormat, Ui, Vec2, text::LayoutJob,
 };
+use mlog_core::table_query::SortKey;
 use mlog_core::view::Viewport;
 
 use crate::format;
@@ -28,13 +29,19 @@ pub trait TableSource {
     fn column_names(&self) -> &[String];
     /// Rows `first..first + count` (fewer at the end).
     fn rows(&self, first: u64, count: u64) -> Vec<TableRow>;
+    /// Rows before any filter, for the width of the row numbers.
+    fn total_rows(&self) -> u64 {
+        self.row_count()
+    }
 }
 
 /// One row, its cells in column order.
 #[derive(Clone, Debug, Default)]
 pub struct TableRow {
-    /// Row number, from 0.
+    /// Row number in the view, from 0.
     pub number: u64,
+    /// Row number in the file, from 0: what the gutter shows.
+    pub original: u64,
     /// The file line it starts on, from 0.
     pub line: u64,
     pub cells: Vec<String>,
@@ -61,6 +68,8 @@ pub struct TableView {
     pub columns: Vec<Column>,
     drag: Option<Drag>,
     pub want_focus: bool,
+    /// The order shown in the header, set by the owner.
+    pub sort: Option<SortKey>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -93,6 +102,18 @@ pub struct TableResponse {
     /// `]` or `[`: go to the next or previous mark.
     pub goto_mark: Option<bool>,
     pub has_focus: bool,
+    /// Sort by this key, or (`Some(None)`) stop sorting.
+    pub sort: Option<Option<SortKey>>,
+    /// Keep (or exclude) the rows with this value in this column.
+    pub filter_value: Option<FilterValue>,
+}
+
+/// "Filter to" or "Exclude" a value, from a column's menu.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FilterValue {
+    pub column: usize,
+    pub value: String,
+    pub exclude: bool,
 }
 
 impl TableView {
@@ -190,7 +211,7 @@ pub fn show(
         }
     }
     let row_count = source.row_count();
-    let layout = measure(ui, rect, row_count, style);
+    let layout = measure(ui, rect, source.total_rows(), style);
     view.viewport
         .resize(row_count, (layout.body.height() / layout.row_height) as f64);
     let widths: Vec<(usize, f32)> = view
@@ -233,6 +254,7 @@ pub fn show(
         .gamma_multiply(0.6);
     let font = style.font.clone();
 
+    painter.rect_filled(rect, 0.0, visuals.extreme_bg_color);
     // Header.
     painter.rect_filled(
         layout.header.union(Rect::from_min_max(
@@ -248,14 +270,38 @@ pub fn show(
         Pos2::new(layout.body.right(), layout.header.bottom()),
     );
     let mut edges: Vec<(usize, f32)> = Vec::new();
+    let pointer = ui.input(|i| i.pointer.interact_pos());
     for &(at, w) in &widths {
         let cell = Rect::from_min_size(
             Pos2::new(x, layout.header.top()),
             Vec2::new(w, layout.header.height()),
         );
         if cell.right() >= header_clip.left() && cell.left() <= header_clip.right() {
-            let name = names.get(view.columns[at].index).map_or("", String::as_str);
-            let galley = cell_galley(ui, name, &font, text_color, w - 2.0 * CELL_PAD);
+            let index = view.columns[at].index;
+            let name = names.get(index).map_or("", String::as_str);
+            let sorted = view.sort.filter(|k| k.column == index);
+            let arrow = if sorted.is_some() { 12.0 } else { 0.0 };
+            let galley = cell_galley(ui, name, &font, text_color, w - 2.0 * CELL_PAD - arrow);
+            if let Some(key) = sorted {
+                let c = Pos2::new(cell.right() - CELL_PAD - 4.0, cell.center().y);
+                let (tip, base) = if key.descending {
+                    (3.0, -3.0)
+                } else {
+                    (-3.0, 3.0)
+                };
+                let points = vec![
+                    Pos2::new(c.x - 4.0, c.y + base),
+                    Pos2::new(c.x + 4.0, c.y + base),
+                    Pos2::new(c.x, c.y + tip),
+                ];
+                painter
+                    .with_clip_rect(header_clip)
+                    .add(egui::Shape::convex_polygon(
+                        points,
+                        visuals.strong_text_color(),
+                        Stroke::NONE,
+                    ));
+            }
             painter.with_clip_rect(cell.intersect(header_clip)).galley(
                 Pos2::new(
                     cell.left() + CELL_PAD,
@@ -274,7 +320,27 @@ pub fn show(
                 id.with(("header", view.columns[at].index)),
                 Sense::click(),
             );
-            hit.context_menu(|ui| column_menu(ui, view, at, source));
+            let label = name.to_string();
+            hit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+            let on_edge = pointer.is_some_and(|p| {
+                (p.x - cell.right()).abs() <= 4.0 || (p.x - cell.left()).abs() <= 4.0
+            });
+            if hit.clicked() && !on_edge {
+                // Ascending, then descending, then the file's order.
+                out.sort = Some(match sorted {
+                    None => Some(SortKey {
+                        column: index,
+                        descending: false,
+                    }),
+                    Some(k) if !k.descending => Some(SortKey {
+                        column: index,
+                        descending: true,
+                    }),
+                    Some(_) => None,
+                });
+            }
+            hit.on_hover_text("Click to sort; right-click for more")
+                .context_menu(|ui| column_menu(ui, view, at, source, &mut out));
         }
         edges.push((at, cell.right()));
         x += w;
@@ -286,7 +352,6 @@ pub fn show(
     );
 
     // Resizing: drag a header edge.
-    let pointer = ui.input(|i| i.pointer.interact_pos());
     let near_edge = pointer.and_then(|p| {
         (header_clip.expand2(Vec2::new(4.0, 0.0)).contains(p))
             .then(|| {
@@ -352,7 +417,7 @@ pub fn show(
         gutter_painter.text(
             Pos2::new(layout.gutter.right() - GUTTER_PAD, row_rect.center().y),
             Align2::RIGHT_CENTER,
-            format::count(row.number + 1),
+            format::count(row.original + 1),
             font.clone(),
             weak,
         );
@@ -515,8 +580,62 @@ pub fn row_text(row: &TableRow, view: &TableView) -> String {
         .join("\t")
 }
 
-fn column_menu(ui: &mut Ui, view: &mut TableView, at: usize, source: &dyn TableSource) {
+fn column_menu(
+    ui: &mut Ui,
+    view: &mut TableView,
+    at: usize,
+    source: &dyn TableSource,
+    out: &mut TableResponse,
+) {
     let count = view.columns.len();
+    let index = view.columns[at].index;
+    let sorted = view.sort.filter(|k| k.column == index);
+    for (label, descending) in [("Sort Ascending", false), ("Sort Descending", true)] {
+        let on = sorted.is_some_and(|k| k.descending == descending);
+        if ui.add(egui::Button::selectable(on, label)).clicked() {
+            out.sort = Some(Some(SortKey {
+                column: index,
+                descending,
+            }));
+            ui.close();
+        }
+    }
+    if view.sort.is_some() && ui.button("File Order").clicked() {
+        out.sort = Some(None);
+        ui.close();
+    }
+    ui.separator();
+    let current = view
+        .cursor
+        .and_then(|c| source.rows(c, 1).pop())
+        .and_then(|r| r.cells.get(index).cloned());
+    match current {
+        Some(value) => {
+            let shown: String = value.chars().take(24).collect();
+            let shown = if shown.len() < value.len() {
+                format!("{shown}…")
+            } else {
+                shown
+            };
+            for (label, exclude) in [("Filter to", false), ("Exclude", true)] {
+                if ui.button(format!("{label} \"{shown}\"")).clicked() {
+                    out.filter_value = Some(FilterValue {
+                        column: index,
+                        value: value.clone(),
+                        exclude,
+                    });
+                    ui.close();
+                }
+            }
+        }
+        None => {
+            ui.add_enabled(
+                false,
+                egui::Button::new("Filter to the Current Row's Value"),
+            );
+        }
+    }
+    ui.separator();
     let visible = view.columns.iter().filter(|c| c.visible).count();
     if ui
         .add_enabled(visible > 1, egui::Button::new("Hide Column"))

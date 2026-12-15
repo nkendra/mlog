@@ -1618,14 +1618,19 @@ fn table_area(ui: &mut Ui, tab: &mut Tab, full: egui::Rect, active: usize, style
         }
         table.synced_line = tab.main.cursor;
     }
-    let (bar, rest) = full.split_top_bottom_at_y(full.top() + TABLE_BAR);
-    ui.painter().rect_filled(bar, 0.0, ui.visuals().panel_fill);
+    let (bars, rest) = full.split_top_bottom_at_y(full.top() + 2.0 * TABLE_BAR);
+    let (bar, filter_bar) = bars.split_top_bottom_at_y(bars.top() + TABLE_BAR);
+    ui.painter().rect_filled(bars, 0.0, ui.visuals().panel_fill);
     let action = ui
         .scope_builder(
             egui::UiBuilder::new().max_rect(bar.shrink2(Vec2::new(6.0, 2.0))),
             |ui| csv_ui::toolbar(ui, table),
         )
         .inner;
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(filter_bar.shrink2(Vec2::new(6.0, 2.0))),
+        |ui| csv_ui::filter_bar(ui, table),
+    );
     let failed = table.error.is_some();
     let response = match table.parts(&snapshot) {
         (Some(source), view) => {
@@ -1663,6 +1668,12 @@ fn table_area(ui: &mut Ui, tab: &mut Tab, full: egui::Rect, active: usize, style
     }
     if response.activated {
         table.detail = !table.detail;
+    }
+    if let Some(key) = response.sort {
+        table.set_sort(key);
+    }
+    if let Some(f) = response.filter_value {
+        table.filter_to(f);
     }
     if let Some(text) = response.copy {
         ui.ctx().copy_text(text);

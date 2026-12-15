@@ -1383,7 +1383,9 @@ fn csv_files_open_as_tables() {
     // Hide a column from the Columns menu.
     harness.get_by_label("Columns").click();
     harness.run_steps(2);
-    harness.get_by_label("region").click();
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::CheckBox, "region")
+        .click();
     harness.run_steps(2);
     let table = harness.state().tabs()[0].table.as_ref().unwrap();
     assert_eq!(table.view.hidden_columns(), 1);
@@ -1409,4 +1411,168 @@ fn csv_files_open_as_tables() {
     let tab = &harness.state().tabs()[0];
     assert!(tab.table.is_none());
     assert_eq!(tab.main.cursor, Some(line));
+}
+
+/// Filters and sorting: the filter box keeps matching rows, a header click sorts them, the
+/// cursor still moves the text view, and "Filter to" adds to the filter.
+#[test]
+fn csv_tables_filter_and_sort() {
+    use mlog_core::table_query::SortKey;
+    let dir = tempfile::tempdir().unwrap();
+    let csv = sample_csv(dir.path(), "readings.csv", 300_000);
+    let mut harness = harness(vec![csv.clone()]);
+    settle(&mut harness);
+    let ready = |app: &MlogApp| {
+        app.tabs()[0]
+            .table
+            .as_ref()
+            .is_some_and(|t| t.records().is_some() && !t.names.is_empty() && t.busy().is_none())
+    };
+    step_until(&mut harness, "the records", ready);
+    // Every row's fields, to check against.
+    let rows: Vec<mlog_core::table::Row> = {
+        let tab = &harness.state().tabs()[0];
+        let table = tab.table.as_ref().unwrap();
+        let snapshot = tab.doc.as_ref().unwrap().snapshot();
+        let records = table.records().unwrap();
+        mlog_core::table::read_rows(
+            &snapshot,
+            records,
+            &table.dialect,
+            1,
+            records.len(),
+            1 << 20,
+        )
+        .unwrap()
+    };
+    let down: Vec<&mlog_core::table::Row> = rows.iter().filter(|r| r.fields[4] == "DOWN").collect();
+    assert!(down.len() > 10);
+
+    // Type a filter and apply it.
+    harness.state_mut().tabs_mut()[0]
+        .table
+        .as_mut()
+        .unwrap()
+        .filter_text = "status = DOWN".into();
+    harness.run_steps(2);
+    harness.get_by_label("Apply").click();
+    harness.run_steps(2);
+    step_until(&mut harness, "the filter", ready);
+    let table = harness.state().tabs()[0].table.as_ref().unwrap();
+    assert!(table.filtered());
+    assert_eq!(table.row_count(), down.len() as u64);
+    assert_eq!(table.line_of_row(0), Some(down[0].line));
+
+    // Click a header: ascending; again: descending.
+    harness.get_by_label("value_a").click();
+    harness.run_steps(2);
+    step_until(&mut harness, "the sort", ready);
+    let value_a = harness.state().tabs()[0]
+        .table
+        .as_ref()
+        .unwrap()
+        .names
+        .iter()
+        .position(|n| n == "value_a")
+        .unwrap();
+    assert_eq!(
+        harness.state().tabs()[0].table.as_ref().unwrap().sort_key(),
+        Some(SortKey {
+            column: value_a,
+            descending: false
+        })
+    );
+    harness.get_by_label("value_a").click();
+    harness.run_steps(2);
+    step_until(&mut harness, "the sort", ready);
+    let table = harness.state().tabs()[0].table.as_ref().unwrap();
+    assert_eq!(
+        table.sort_key(),
+        Some(SortKey {
+            column: value_a,
+            descending: true
+        })
+    );
+    let mut want: Vec<(f64, u64)> = down
+        .iter()
+        .map(|r| (r.fields[value_a].parse::<f64>().unwrap(), r.line))
+        .collect();
+    want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    for row in [0u64, 1, 2, down.len() as u64 - 1] {
+        assert_eq!(
+            table.line_of_row(row),
+            Some(want[row as usize].1),
+            "row {row}"
+        );
+    }
+
+    // Moving in the sorted table moves the text view's cursor.
+    harness.state_mut().tabs_mut()[0]
+        .table
+        .as_mut()
+        .unwrap()
+        .view
+        .want_focus = true;
+    harness.run_steps(2);
+    press(&mut harness, Key::Home);
+    press(&mut harness, Key::ArrowDown);
+    harness.run_steps(2);
+    assert_eq!(cursor(&harness), Some(want[1].1));
+    screenshot(&mut harness, "table-filter-sort");
+
+    // "Filter to" a value adds to the filter.
+    let region = rows.iter().find(|r| r.line == want[1].1).unwrap().fields[2].clone();
+    let tab = &mut harness.state_mut().tabs_mut()[0];
+    tab.table
+        .as_mut()
+        .unwrap()
+        .filter_to(crate::table_view::FilterValue {
+            column: 2,
+            value: region.clone(),
+            exclude: false,
+        });
+    step_until(&mut harness, "the second filter", ready);
+    let table = harness.state().tabs()[0].table.as_ref().unwrap();
+    assert_eq!(
+        table.filter_text,
+        format!("status = DOWN and region = {region}")
+    );
+    let both = down.iter().filter(|r| r.fields[2] == region).count() as u64;
+    assert_eq!(table.row_count(), both);
+    // Still sorted, and the cursor is still on its row.
+    assert!(table.sort_key().is_some());
+    assert_eq!(
+        table.line_of_row(table.view.cursor.unwrap()),
+        Some(want[1].1)
+    );
+
+    // A bad filter explains itself and keeps the rows.
+    harness.state_mut().tabs_mut()[0]
+        .table
+        .as_mut()
+        .unwrap()
+        .filter_text = "state = UP".into();
+    harness.run_steps(2);
+    harness.get_by_label("Apply").click();
+    harness.run_steps(2);
+    let table = harness.state().tabs()[0].table.as_ref().unwrap();
+    assert!(
+        table
+            .filter_error
+            .as_deref()
+            .unwrap()
+            .contains("no column \"state\"")
+    );
+    assert_eq!(table.row_count(), both);
+    harness.run_steps(2);
+    screenshot(&mut harness, "table-filter-error");
+
+    // Clear: every row again, still sorted.
+    harness.get_by_label("Clear").click();
+    harness.run_steps(2);
+    step_until(&mut harness, "every row", ready);
+    let table = harness.state().tabs()[0].table.as_ref().unwrap();
+    assert!(!table.filtered());
+    assert_eq!(table.row_count(), rows.len() as u64);
+    assert!(table.sort_key().is_some());
 }

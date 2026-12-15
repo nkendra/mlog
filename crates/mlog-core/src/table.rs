@@ -295,9 +295,11 @@ pub fn split(record: &str, d: &Dialect, out: &mut Vec<String>) {
 #[derive(Clone, Debug, Default)]
 pub struct Records {
     /// Lines (from 0) inside a quoted field that began on an earlier line, sorted.
-    continuation: Vec<u64>,
+    pub(crate) continuation: Vec<u64>,
     /// Lines in the part of the file scanned.
     lines: u64,
+    /// Bytes scanned: where the last record ends.
+    pub bytes: u64,
     /// Quotes taken as text because the field they opened never closed.
     pub stray_quotes: u64,
 }
@@ -419,7 +421,9 @@ pub fn scan(
             let mut b = [0u8];
             source.read_uncached(len - 1, &mut b)? == 1 && b[0] != b'\n'
         };
-        return Ok(Records::lines_only(lines + u64::from(last_unterminated)));
+        let mut records = Records::lines_only(lines + u64::from(last_unterminated));
+        records.bytes = len;
+        return Ok(records);
     };
     // Parts end just after a newline.
     let mut bounds = vec![0u64];
@@ -502,6 +506,7 @@ pub fn scan(
         source.read_uncached(len - 1, &mut b)? == 1 && b[0] != b'\n'
     };
     records.lines = line + u64::from(last_unterminated);
+    records.bytes = len;
     records.continuation.shrink_to_fit();
     Ok(records)
 }
@@ -602,7 +607,7 @@ fn count(bytes: &[u8], byte: u8) -> u64 {
     bytes.iter().filter(|&&b| b == byte).count() as u64
 }
 
-fn threads() -> usize {
+pub(crate) fn threads() -> usize {
     std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .clamp(1, 16)
@@ -668,7 +673,8 @@ pub fn read_rows(
 }
 
 /// Column widths in characters for display: from the header and a sample of rows, the 90th
-/// percentile of each column's lengths, between `min` and `max`.
+/// percentile of each column's lengths, widened to fit its longest value up to 16 characters,
+/// between `min` and `max`.
 pub fn column_widths(
     header: &[String],
     rows: &[Vec<String>],
@@ -693,8 +699,10 @@ pub fn column_widths(
                 .get(lengths.len().saturating_sub(1) * 9 / 10)
                 .copied()
                 .unwrap_or(0);
+            // Short values (ids, codes) fit whole, however rare the longest.
+            let longest = lengths.last().copied().unwrap_or(0).min(16);
             let name = header.get(c).map_or(0, |h| h.chars().count());
-            p90.max(name).clamp(min, max)
+            p90.max(longest).max(name).clamp(min, max)
         })
         .collect()
 }
@@ -878,6 +886,8 @@ mod tests {
         let rows: Vec<Vec<String>> = (0..10)
             .map(|i| vec![i.to_string(), "x".repeat(if i == 9 { 200 } else { 5 })])
             .collect();
-        assert_eq!(column_widths(&header, &rows, 3, 40), [3, 11]);
+        assert_eq!(column_widths(&header, &rows, 3, 40), [3, 16]);
+        let rows: Vec<Vec<String>> = (0..10).map(|i| vec![format!("{}", i * 1000)]).collect();
+        assert_eq!(column_widths(&header, &rows, 3, 40)[0], 4);
     }
 }

@@ -154,6 +154,28 @@ impl Container {
         }
     }
 
+    fn for_each(&self, mut f: impl FnMut(u16)) {
+        match self {
+            Container::Array(a) => a.iter().copied().for_each(f),
+            Container::Bitmap(words, _) => {
+                for (w, &bits) in words.iter().enumerate() {
+                    let mut b = bits;
+                    while b != 0 {
+                        f((w * 64 + b.trailing_zeros() as usize) as u16);
+                        b &= b - 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn len(&self) -> u64 {
+        match self {
+            Container::Array(a) => a.len() as u64,
+            Container::Bitmap(_, n) => u64::from(*n),
+        }
+    }
+
     /// Entries less than `low`, in order.
     fn below(&self, low: u16) -> Vec<u16> {
         match self {
@@ -221,6 +243,29 @@ impl LineSet {
             }
         }
         self.len += 1;
+    }
+
+    /// Adds every line of `other`, whose lines must all come after this set's.
+    pub fn append(&mut self, other: LineSet) {
+        let mut blocks = other.keys.into_iter().zip(other.containers);
+        if let Some((key, container)) = blocks.next() {
+            if self.keys.last() == Some(&key) {
+                container.for_each(|low| self.push(key * BLOCK_LEN + u64::from(low)));
+            } else {
+                self.push_block(key, container);
+            }
+        }
+        for (key, container) in blocks {
+            self.push_block(key, container);
+        }
+    }
+
+    fn push_block(&mut self, key: u64, container: Container) {
+        debug_assert!(self.keys.last().is_none_or(|&k| k < key));
+        self.keys.push(key);
+        self.before.push(self.len);
+        self.len += container.len();
+        self.containers.push(container);
     }
 
     /// Adds every line in `range`, which must start after the last line.
