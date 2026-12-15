@@ -202,6 +202,17 @@ impl Snapshot {
         self.index.read().unwrap().len()
     }
 
+    /// The line holding byte `offset`, once that part of the file is indexed.
+    pub fn line_at_offset(&self, offset: u64) -> io::Result<Option<u64>> {
+        self.index.read().unwrap().record_at(offset, &self.source)
+    }
+
+    /// Where line `line` starts.
+    pub fn line_start(&self, line: u64) -> io::Result<Option<u64>> {
+        let ranges = self.index.read().unwrap().ranges(line, 1, &self.source)?;
+        Ok(ranges.first().map(|r| r.start))
+    }
+
     /// Reads up to `count` lines from `first`, each cut to at most `max_bytes` bytes.
     pub fn lines(&self, first: u64, count: u64, max_bytes: usize) -> io::Result<Vec<Line>> {
         let ranges = self

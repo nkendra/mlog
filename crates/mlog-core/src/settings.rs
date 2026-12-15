@@ -50,6 +50,14 @@ pub struct Settings {
     /// Started with no files, reopen the ones open last time.
     pub reopen_files: bool,
     pub highlighters: Vec<Rule>,
+    pub packs: PackSettings,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PackSettings {
+    /// Folders to look for packs in, in order (`~` is the home folder).
+    pub paths: Vec<PathBuf>,
 }
 
 impl Default for Settings {
@@ -61,6 +69,7 @@ impl Default for Settings {
             density: Density::Comfortable,
             reopen_files: true,
             highlighters: Vec::new(),
+            packs: PackSettings::default(),
         }
     }
 }
@@ -188,6 +197,9 @@ mod tests {
                 background: None,
                 enabled: true,
             }],
+            packs: PackSettings {
+                paths: vec![PathBuf::from("~/packs")],
+            },
         };
         save(&path, &settings).unwrap();
         assert_eq!(load::<Settings>(&path).unwrap(), settings);

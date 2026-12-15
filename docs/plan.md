@@ -17,7 +17,7 @@ and the internal packs repo happens alongside the milestone that needs it.
 | **M3 Search and filtered view v1** ★ | Done; review pending | L | `grep-searcher` spike, then the engine. Modes and options. Background, parallel, progressive, cancellable search. Filtered view with click-to-jump. In-line highlighting. Overview bar. Quick Find. Auto-refresh. Inline regex errors. Search history. | A literal search over 10 GB runs at close to `rg` speed. The UI keeps its frame rate. A new search cancels the old one in about 50 ms. **The view review sets the M5 backlog.** |
 | **M4 glogg parity, v0.1** | Done; tag after daily use | L | Highlighters. Marks. Tabs. Recent files with positions. Settings (font, theme, density). Session restore. Encoding picker. macOS release build. | Used daily instead of glogg. Tag `v0.1.0`. |
 | **M5 View iteration** ★ | Ongoing | — | From the M3 feedback. Likely: filter stack, context lines, timestamps (go-to-time, histogram), multiple filtered views. | Agreed per iteration. |
-| **M6 XML objects and 3GPP pack** ★ | | L | Generic XML object index driven by pack rules, saved to the cache. Breadcrumb. Path search, plus class and attribute queries. Object tree. References. Detail pane. Pack discovery v1 (`[packs] paths`, `MLOG_PACK_PATH`, schema v1, `extends`, Packs settings page, `mlog packs list`, `check`, `add`, `update` and `init`, `docs/packs.md`). Create `nkendra/mlog-3gpp` with the bulk CM pack and fictional test files. | On a 20 GB bulk CM export, finding an object by DN pattern and jumping to it takes seconds. The breadcrumb shows the DN at the cursor. References are clickable. **User tests with real files.** |
+| **M6 XML objects and 3GPP pack** ★ | Core done; review pending | L | Generic XML object index driven by pack rules, saved to the cache. Breadcrumb. Path search, plus class and attribute queries. Object tree. References. Detail pane. Pack discovery v1 (`[packs] paths`, `MLOG_PACK_PATH`, schema v1, `extends`, Packs settings page, `mlog packs list`, `check`, `add`, `update` and `init`, `docs/packs.md`). Create `nkendra/mlog-3gpp` with the bulk CM pack and fictional test files. | On a 20 GB bulk CM export, finding an object by DN pattern and jumping to it takes seconds. The breadcrumb shows the DN at the cursor. References are clickable. **User tests with real files.** |
 | **M7 Claude via MCP** ★ | | M | Query layer, including object tools and check results. Error templates. JSONL and object-class profiles. Redaction. Findings store and audit log. `mlog mcp` and the GUI endpoint. Findings panel. Public Claude Code plugin and generic skills. `mlog setup claude`. Off by default; `team.toml`. | Set up in three steps or fewer. Triage and "review these cells for inconsistent settings" both produce findings in mlog. **User reviews usefulness.** |
 | **M8 Plugins and checks** | | M | Pack rules v2 (parent classes, values and ranges, required attributes, reference consistency). Plugin protocol and host API. Python helper library. Plugin capabilities in the UI and through MCP. `[[tools]]` and `[[decoders]]`. Trust prompts. `mlog plugins test`. `mlog-plugin-authoring` skill. Example plugin. | Claude Code writes a working plugin from a short description, and teammates get it with `git pull`. A Python plugin meets the speed targets. |
 | **M9 Records and tables** ★ | | L | CSV and flat XML record scanners. CSV/TSV table view with filters, sorting and a row detail pane. Object table view. | A multi-GB CSV filters by column. Every cell in a 20 GB export appears in one sortable table. **User tests with real data.** |
@@ -134,6 +134,40 @@ Notes:
 - **Not done:** drag-and-drop reordering of highlighters, pack-supplied highlighter presets
   (M6), and a CJK fallback-font check (a risk noted in M2, still open).
 
+**2026-12-14, M6 core done, pending the user's tests with real files.** Results are in
+`benchmarks.md`; the pack format is in `packs.md`. Notes:
+
+- **Engine:** `mlog_core::objects` builds an on-disk index (24 bytes per object plus the ids,
+  D21) with its own tag scanner (D22): 54M objects from the 56.6 GiB export in 52 s, 2.2 GiB
+  on disk, 16 MB of memory. Path patterns search all 54M objects in under 2.5 s; exact DNs take
+  under 0.1 s, so there is no hash table.
+- **Where the index lives:** the platform cache folder, which answers the question left open
+  by the gzip decision. It is derived data, about 4% of the file, and can always be rebuilt.
+  An index is replaced when its file changes; indexes for deleted files aren't cleaned up yet.
+- **Packs:** `mlog_core::pack` reads schema v1 (detection, object rules, class overrides with
+  `strip_prefix`, path format, references, highlighters, `extends`), finds packs on the pack
+  paths, and picks one per file. `mlog packs list` and `check` work; `add`, `update` and `init`
+  are deferred. Settings has a Packs section. The example pack is `testdata/packs/`.
+- **GUI:** a bar above the main view with the path at the cursor (each part a link), the
+  reference check ("Go to reference" or "Reference target missing"), Find References (a text
+  search for the object's path, into the filtered view) and Find Objects (Cmd+Shift+F, a window
+  listing matching paths; D23).
+- **`nkendra/mlog-3gpp`:** created as a local repo next to this one (no remote yet), with the
+  generic Bulk CM pack, a Claude Code skill and plugin files, and a generator for fictional
+  exports.
+- **Found on the real file:** references to vendor-specific objects keep the `vsData` prefix
+  that the class override strips. Matching now accepts a class with or without a stripped
+  prefix.
+- **Deviation to review:** the spec says object search results fill the filtered view. Find
+  Objects lists paths in a window instead (D23), since a path says more than the element's
+  line.
+- **Not done (later in M6 or after the review):** class and attribute queries beyond path
+  patterns, the object tree with counts per class, the detail pane, a whole-file reference
+  check (M8), cleaning up old indexes, and building the object index in parallel (it is
+  CPU-bound at 1.1 GiB/s on one thread).
+- **Cosmetic:** a Find References match also colours the `<` after the path, since the regex
+  needs to see where the path ends.
+
 ## Risks
 
 | Risk | Mitigation |
@@ -142,7 +176,7 @@ Notes:
 | Layout cost of long or many visible lines. | Cap per-line layout and cache galleys. |
 | `grep-searcher` doesn't fit incremental, range-based search. | Spike first in M3; fall back to our own chunked engine. |
 | Slow disk reads stall rendering. | Files are local, so synchronous cached reads should do. Add async fetching only if measurements show stalls. |
-| The object index is too large for the biggest exports. | Compact encoding, saved to disk. Measure in M6 on generated 20 GB files. |
+| The object index is too large for the biggest exports. | Done in M6: 24 bytes per object on disk, read through a block cache; 2.2 GiB for 54M objects. |
 | Exports vary in ways the object rules don't cover. | Rules are declarative and packs can override them. Test against real files in `testdata/private/`. |
 | Python plugins are too slow. | Push whole-file work into Rust and batch results. Measure in M8. |
 | Plugins run code from a shared repo. | Only from paths you added, confirmed on first run and on updates, in separate processes. |

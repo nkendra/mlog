@@ -6,8 +6,11 @@ A fast log file explorer for very large files: a modern successor to
 > **Status: pre-alpha, close to glogg parity.** mlog opens multi-GB files at once, indexes them
 > at disk or page-cache speed, scrolls and jumps anywhere instantly, follows growing files, and
 > searches them in parallel with results shown as they arrive. Highlighters, marks, recent
-> files with their positions, session restore, settings and an encoding picker are in (M4). See [docs/plan.md](docs/plan.md)
-> for progress and [docs/benchmarks.md](docs/benchmarks.md) for numbers.
+> files with their positions, session restore, settings and an encoding picker are in (M4).
+> Huge XML files get an object index: the path of the object at the cursor, references you
+> can follow, and finding objects by path pattern, with rules from packs (M6). See
+> [docs/plan.md](docs/plan.md) for progress and [docs/benchmarks.md](docs/benchmarks.md) for
+> numbers.
 
 ## Why
 
@@ -73,7 +76,8 @@ Settings and remembered state live in `~/Library/Application Support/mlog` on ma
 | `n`/`N`, `*`/`#` | Find again; find the selected text forward or backward |
 | `m`, or click left of a line number | Mark or unmark the line; marked lines join the filtered view |
 | `]`/`[` | Next and previous mark |
-| Cmd+, | Settings: font, size, theme, density |
+| Cmd+Shift+F | Find Objects by path pattern, in an XML file with an object index |
+| Cmd+, | Settings: font, size, theme, density, packs |
 | Cmd+C | Copy the selection, or the current line |
 | Cmd+R, Cmd+W | Reload, close |
 
@@ -84,7 +88,26 @@ mlog index app.log            # line count, longest line, encoding, indexing spe
 mlog lines app.log 1000 20    # print lines 1000 to 1019
 mlog search app.log 'ERROR|WARN'   # matching lines with line numbers (-c count, -i, -v, -F)
 mlog gunzip app.log.gz        # write app.log next to it (via app.log.partial); never overwrites
+mlog objects export.xml --find 'Cell=*'   # index XML objects (cached), find them by path
+mlog objects export.xml --at 123456       # the path of the object at a byte offset
+mlog packs list               # pack folders, the packs found, and problems
+mlog packs check DIR [FILE...]   # check a pack, and which files it detects
 ```
+
+## XML objects and packs
+
+For an XML file, mlog can index every object (an element with an `id`, say) and show the path of
+the one at the cursor in a bar above the view, such as `Region=R1,Site=S1,Equipment=EQ1`. Click
+a part to go to it. On a line that refers to another object, the bar says whether the target
+exists and goes to it. Find References searches the file for the current object's path. Find
+Objects (Cmd+Shift+F) lists objects by pattern: `*` and `?` within a part, `**` for any number
+of parts.
+
+Which elements are objects, how paths are written and which elements hold references comes from
+a **pack**: a folder with an `mlog-pack.toml`, usually in its own repo. Add pack folders in
+Settings. Without a pack, an XML file gets an "Index objects" button that uses generic rules.
+See [docs/packs.md](docs/packs.md) for the format, and `testdata/packs/` for an example. The
+index is saved in the cache folder, so a file opens with its objects at once the next time.
 
 ## Test data
 
@@ -102,11 +125,11 @@ The same `--seed` always produces the same file. `testdata/generated/` is git-ig
 ## Layout
 
 ```
-crates/mlog-core/   engine: file access, record index, search, marks, filters
+crates/mlog-core/   engine: file access, record index, search, marks, XML objects, packs
 crates/mlog/        egui application
 crates/mlog-gen/    fictional test-data generator
-docs/               feature spec, architecture, plan, benchmarks
-testdata/           small fixtures (generated/ and private/ are git-ignored)
+docs/               feature spec, architecture, packs, plan, benchmarks
+testdata/           small fixtures and an example pack (generated/ and private/ are git-ignored)
 ```
 
 ## License

@@ -10,6 +10,7 @@ mod cli;
 mod config;
 mod format;
 mod log_view;
+mod objects_ui;
 mod search_ui;
 mod settings_ui;
 mod tab;

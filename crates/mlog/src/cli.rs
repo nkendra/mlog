@@ -12,8 +12,12 @@ use mlog_core::decode;
 use mlog_core::document::{Document, DocumentOptions};
 use mlog_core::gzip;
 use mlog_core::index::{self, Extended, RecordIndex};
+use mlog_core::objects::{self, ObjectIndex, PathQuery, Rules};
+use mlog_core::pack::{self, Pack, XmlRules};
 use mlog_core::search;
 use mlog_core::source::Source;
+
+use crate::config::Store;
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -54,6 +58,38 @@ pub enum Command {
         #[arg(long, default_value_t = 1000)]
         max: u64,
     },
+    /// Index the objects in an XML file, then find objects by path or show the path at an
+    /// offset. The index is kept in mlog's cache, so later runs start at once.
+    Objects {
+        file: PathBuf,
+        /// Use this pack folder's rules instead of the pack mlog would pick.
+        #[arg(long)]
+        pack: Option<PathBuf>,
+        /// Find objects whose path ends with this pattern (`*`, `?`, and `**` for any number
+        /// of components).
+        #[arg(short, long)]
+        find: Option<String>,
+        /// Match the pattern from the top of the path, not just its end.
+        #[arg(long)]
+        anchored: bool,
+        /// Ignore case when finding.
+        #[arg(short, long)]
+        ignore_case: bool,
+        /// Print the path of the object at this byte offset.
+        #[arg(long)]
+        at: Option<u64>,
+        /// Print at most this many objects.
+        #[arg(long, default_value_t = 50)]
+        max: usize,
+        /// Build the index again even if one is cached.
+        #[arg(long)]
+        rebuild: bool,
+    },
+    /// Packs: list the ones mlog finds, or check one.
+    Packs {
+        #[command(subcommand)]
+        command: PacksCommand,
+    },
     /// Decompress a .gz file to a visible file next to it (or to --out), via a .partial file.
     Gunzip {
         file: PathBuf,
@@ -67,8 +103,27 @@ pub enum Command {
     },
 }
 
+#[derive(Subcommand)]
+pub enum PacksCommand {
+    /// List the packs found on the pack paths, and any problems.
+    List,
+    /// Check a pack folder, and optionally which sample files it detects.
+    Check { dir: PathBuf, samples: Vec<PathBuf> },
+}
+
 pub fn run(command: Command) -> ExitCode {
     let result = match command {
+        Command::Objects {
+            file,
+            pack,
+            find,
+            anchored,
+            ignore_case,
+            at,
+            max,
+            rebuild,
+        } => objects_cmd(&file, pack, find, anchored, ignore_case, at, max, rebuild),
+        Command::Packs { command } => packs_cmd(command),
         Command::Index { file } => index_file(&file),
         Command::Lines {
             file,
@@ -395,5 +450,206 @@ fn gunzip(gz: &Path, out: Option<PathBuf>, force: bool) -> io::Result<()> {
                 partial.display()
             ),
         )),
+    }
+}
+
+/// The XML rules for a file: from `--pack`, or the pack that detects it, or generic rules.
+fn rules_for(path: &Path, pack_dir: Option<PathBuf>) -> io::Result<(Rules, String)> {
+    let store = Store::default_location();
+    let settings = store.load_settings().0;
+    let packs = store.discover_packs(&settings);
+    let pack = match pack_dir {
+        Some(dir) => {
+            let chosen = Pack::load(&dir).map_err(io::Error::other)?;
+            Some(packs.resolve_with(chosen).map_err(io::Error::other)?)
+        }
+        None => {
+            let mut sample = vec![0u8; pack::DETECT_SAMPLE];
+            let n = Source::open(path)?.read_uncached(0, &mut sample)?;
+            packs.for_file(path, &sample[..n]).cloned()
+        }
+    };
+    Ok(match pack {
+        Some(p) if p.xml.is_some() => {
+            let title = format!("pack {}", p.id);
+            (Rules::new(p.xml.as_ref().unwrap()), title)
+        }
+        _ => (Rules::new(&XmlRules::default()), "generic rules".into()),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn objects_cmd(
+    path: &Path,
+    pack_dir: Option<PathBuf>,
+    find: Option<String>,
+    anchored: bool,
+    ignore_case: bool,
+    at: Option<u64>,
+    max: usize,
+    rebuild: bool,
+) -> io::Result<()> {
+    open_plain(path)?;
+    let (rules, rules_name) = rules_for(path, pack_dir)?;
+    let cache = Store::default_location().objects_cache();
+    if rebuild {
+        let base = objects::index_base(&cache, path, &rules)?;
+        for ext in ["meta", "rec", "ids"] {
+            let _ = std::fs::remove_file(base.with_extension(ext));
+            let mut p = base.as_os_str().to_owned();
+            p.push(format!(".{ext}"));
+            let _ = std::fs::remove_file(PathBuf::from(p));
+        }
+    }
+    let progress = std::sync::Arc::new(objects::Progress::default());
+    let cancel = AtomicBool::new(false);
+    let started = Instant::now();
+    let total = std::fs::metadata(path)?.len();
+    let show = io::stderr().is_terminal();
+    let index = std::thread::scope(|scope| {
+        let p = progress.clone();
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let d = done.clone();
+        if show {
+            scope.spawn(move || {
+                while !d.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let bytes = p.bytes.load(Ordering::Relaxed);
+                    if bytes > 0 {
+                        eprint!(
+                            "\rindexing objects: {:5.1}%  {} objects ",
+                            bytes as f64 * 100.0 / total.max(1) as f64,
+                            p.objects.load(Ordering::Relaxed)
+                        );
+                    }
+                }
+            });
+        }
+        let r = objects::open_or_build(&cache, path, &rules, &progress, &cancel);
+        done.store(true, Ordering::Relaxed);
+        r
+    })?;
+    if show {
+        eprint!("\r{:60}\r", "");
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    let mut out = io::stdout().lock();
+    writeln!(out, "rules:      {rules_name}")?;
+    writeln!(out, "objects:    {}", index.len())?;
+    writeln!(out, "classes:    {}", index.meta.classes.len())?;
+    writeln!(
+        out,
+        "index:      {:.1} MiB on disk, built in {:.1} s{}",
+        index.disk_bytes() as f64 / (1 << 20) as f64,
+        index.meta.build_seconds,
+        if elapsed + 0.5 < index.meta.build_seconds {
+            format!(" (cached; opened in {:.2} s)", elapsed)
+        } else {
+            String::new()
+        }
+    )?;
+    if let Some(offset) = at {
+        match index.at_offset(offset)? {
+            Some(o) => writeln!(out, "at {offset}:    {}", index.path(o.index)?)?,
+            None => writeln!(out, "at {offset}:    (no object)")?,
+        }
+    }
+    if let Some(pattern) = find {
+        find_objects(&mut out, &index, &pattern, anchored, ignore_case, max)?;
+    }
+    Ok(())
+}
+
+fn find_objects(
+    out: &mut impl Write,
+    index: &ObjectIndex,
+    pattern: &str,
+    anchored: bool,
+    ignore_case: bool,
+    max: usize,
+) -> io::Result<()> {
+    let query = PathQuery::new(pattern, index.rules.separator(), anchored, ignore_case);
+    let started = Instant::now();
+    let mut hits = Vec::new();
+    let mut total = 0u64;
+    let looked = index.search(
+        &query,
+        &AtomicBool::new(false),
+        &std::sync::atomic::AtomicU64::new(0),
+        |i| {
+            total += 1;
+            if hits.len() < max {
+                hits.push(i);
+            }
+            true
+        },
+    )?;
+    let elapsed = started.elapsed();
+    for i in hits {
+        let o = index.get(i)?;
+        writeln!(out, "{:>14}  {}", o.start, index.path(i)?)?;
+    }
+    writeln!(
+        out,
+        "{total} objects match {pattern:?}; looked at {looked} in {:.2} s",
+        elapsed.as_secs_f64()
+    )?;
+    Ok(())
+}
+
+fn packs_cmd(command: PacksCommand) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    match command {
+        PacksCommand::List => {
+            let store = Store::default_location();
+            let settings = store.load_settings().0;
+            let paths = store.pack_paths(&settings);
+            writeln!(out, "Pack paths:")?;
+            for p in &paths {
+                writeln!(
+                    out,
+                    "  {}{}",
+                    p.display(),
+                    if p.exists() { "" } else { "  (missing)" }
+                )?;
+            }
+            let packs = pack::Packs::discover(&paths);
+            writeln!(out, "Packs:")?;
+            if packs.packs.is_empty() {
+                writeln!(out, "  (none)")?;
+            }
+            for p in &packs.packs {
+                writeln!(
+                    out,
+                    "  {:<24} {}{}",
+                    p.id,
+                    p.dir.display(),
+                    p.extends
+                        .as_ref()
+                        .map(|e| format!("  (extends {e})"))
+                        .unwrap_or_default()
+                )?;
+            }
+            for problem in &packs.problems {
+                writeln!(out, "Problem: {problem}")?;
+            }
+            Ok(())
+        }
+        PacksCommand::Check { dir, samples } => {
+            let pack = Pack::load(&dir).map_err(io::Error::other)?;
+            writeln!(out, "{}: schema {} OK", pack.id, pack.schema_version)?;
+            for sample in samples {
+                let mut bytes = vec![0u8; pack::DETECT_SAMPLE];
+                let n = Source::open(&sample)?.read_uncached(0, &mut bytes)?;
+                let yes = pack.detects(&sample, &bytes[..n]);
+                writeln!(
+                    out,
+                    "  {}: {}",
+                    sample.display(),
+                    if yes { "detected" } else { "not detected" }
+                )?;
+            }
+            Ok(())
+        }
     }
 }

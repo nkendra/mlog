@@ -210,6 +210,56 @@ times until every thread has stopped, 10 times: worst 1.8 ms on the cached 5 GiB
 | The UI keeps its frame rate | Under 2.2 ms per frame while searching, with 54M results arriving |
 | A new search cancels the old one in about 50 ms | 2 to 11 ms |
 
+## M6 results (2026-12-14)
+
+### Object index, 2 GiB generated inventory
+
+`mlog-gen xml --size 2G` with the example pack (`testdata/packs/example-inventory`),
+`mlog objects FILE --pack DIR --find PATTERN`, release build, file in the page cache:
+
+| | |
+|---|---|
+| Objects, classes | 3,636,504, 7 (the count matches `grep -c ' id="'`) |
+| Build | 2.2 s (0.9 GiB/s) |
+| Index on disk | 96.5 MiB (4.7% of the file) |
+| `Cell=CELL03` (end of path, all objects) | 242,072 matches (as `grep` counts) in 0.15 s |
+| `Region=R7,Site=SITE3010,**,Cell=*` anchored | 1 match in 0.02 s, looking at 1,232 objects |
+| Opening the cached index | under 10 ms |
+
+### Object index, the 56.6 GiB export
+
+With the generic 3GPP pack. The file is larger than memory.
+
+| | |
+|---|---|
+| Objects, classes | 53.9M, 589 |
+| Build | 52.3 s (1.1 GiB/s; CPU-bound, one thread), 16 MB peak memory |
+| Index on disk | 2.2 GiB (3.9% of the file): 1.2 GiB of records, 1 GiB of ids |
+| A one-class pattern over all objects | 2.1 s with the index uncached, 0.7 s cached |
+| Exact DN lookup (10 references from the file) | 60 to 90 ms each, looking at about 1,900 objects |
+
+### The GUI with objects
+
+`big_objects_timing` (an ignored test) opens the export with the index cached:
+
+| | |
+|---|---|
+| Lines and objects ready | 17.6 s: the line index; the object index opens at once |
+| Frame after a jump, with the path bar | mean 2.7 ms, worst 6.3 ms (without the bar: 0.4 and 1.0 ms) |
+| Find Objects, a one-class pattern | tens of thousands of paths listed in 2.2 to 2.4 s; worst frame 1.2 ms |
+
+The extra time per jump is the breadcrumb: about 26 record reads for the binary search, then the
+ancestors and their ids, through the index's block cache.
+
+### M6 exit criteria
+
+| Criterion | Result |
+|---|---|
+| On a 20 GB bulk CM export, finding an object by DN pattern and jumping to it takes seconds | On 56.6 GiB: 0.7 to 2.4 s for a pattern over 54M objects, under 0.1 s for an exact DN; the jump is immediate |
+| The breadcrumb shows the DN at the cursor | Yes, under 7 ms per frame |
+| References are clickable | Yes, checked when the cursor arrives (under 0.1 s); missing targets flagged |
+| User tests with real files | Pending |
+
 ## Reproducing
 
 ```sh

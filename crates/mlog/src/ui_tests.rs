@@ -824,3 +824,304 @@ fn files_come_back_where_they_were_left() {
     assert!(recent.contains(&b), "{recent:?}");
     screenshot(&mut harness, "restored");
 }
+
+/// A fictional inventory XML of about `bytes` bytes, with some broken references.
+fn sample_xml(dir: &Path, name: &str, bytes: u64) -> PathBuf {
+    let path = dir.join(name);
+    let mut out = std::fs::File::create(&path).unwrap();
+    let mut rng = mlog_gen::rng::Rng::new(11);
+    let opts = mlog_gen::xml::XmlOptions { anomaly_rate: 0.05 };
+    mlog_gen::xml::generate(&mut out, &opts, bytes, &mut rng).unwrap();
+    path
+}
+
+/// A store whose settings point at the repo's example packs.
+fn store_with_packs(config: &Path) -> Store {
+    let packs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/packs");
+    let mut settings = mlog_core::settings::Settings::default();
+    settings.packs.paths = vec![packs];
+    mlog_core::settings::save(&config.join("settings.toml"), &settings).unwrap();
+    Store::in_dir(config)
+}
+
+/// Steps until every tab's objects are indexed.
+fn settle_objects(harness: &mut Harness<'_, MlogApp>) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        harness.step();
+        let busy = harness.state().tabs().iter().any(|t| {
+            t.objects
+                .as_ref()
+                .is_none_or(|o| o.index.is_none() && o.error.is_none())
+        });
+        if !busy {
+            break;
+        }
+        assert!(Instant::now() < deadline, "object indexing never finished");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    harness.run_steps(3);
+}
+
+/// Steps until `done` holds.
+fn step_until(harness: &mut Harness<'_, MlogApp>, what: &str, done: impl Fn(&MlogApp) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done(harness.state()) {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        harness.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    harness.run_steps(2);
+}
+
+fn cursor(harness: &Harness<'_, MlogApp>) -> Option<u64> {
+    harness.state().tabs()[0].main.cursor
+}
+
+#[test]
+fn objects_breadcrumb_find_and_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let xml = sample_xml(dir.path(), "inventory.xml", 400_000);
+    let text = std::fs::read_to_string(&xml).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let line_of = |needle: &str| lines.iter().position(|l| l.contains(needle)).unwrap() as u64;
+
+    let mut harness = harness_with(vec![xml.clone()], store_with_packs(config.path()));
+    assert!(harness.state().packs().problems.is_empty());
+    settle(&mut harness);
+    settle_objects(&mut harness);
+    let objects = harness.state().tabs()[0].objects.as_ref().unwrap();
+    assert_eq!(objects.pack.as_ref().unwrap().id, "example-inventory");
+    let index = objects.index.clone().unwrap();
+    assert_eq!(
+        u64::from(index.len()),
+        text.matches(" id=\"").count() as u64
+    );
+
+    // The bar shows the path of the object at the cursor; each part goes to its object.
+    let reference = line_of("<carrierRef>");
+    type_text(&mut harness, &format!("{}G", reference + 1));
+    assert_eq!(cursor(&harness), Some(reference));
+    harness.run_steps(2);
+    for part in ["Region=R1", "Site=SITE0001", "Controller=1", "Cell=CELL01"] {
+        harness.get_by_label(part);
+    }
+    screenshot(&mut harness, "objects-breadcrumb");
+    harness.get_by_label("Site=SITE0001").click();
+    harness.run_steps(2);
+    assert_eq!(cursor(&harness), Some(line_of("<Site id=\"SITE0001\">")));
+
+    // A reference on the cursor line is looked up at once, and can be followed.
+    use crate::objects_ui::RefStatus;
+    let status = |app: &MlogApp| app.tabs()[0].objects.as_ref().unwrap().reference_status();
+    type_text(&mut harness, &format!("{}G", reference + 1));
+    step_until(&mut harness, "the reference check", |app| {
+        matches!(status(app), Some(RefStatus::Found(_)))
+    });
+    harness.get_by_label("Go to reference").click();
+    harness.run_steps(2);
+    let carrier = line_of("<Carrier id=\"1\">");
+    assert_eq!(cursor(&harness), Some(carrier));
+
+    // Find References searches for the object's path: the cell that uses this carrier.
+    harness.get_by_label("Find References").click();
+    settle_search(&mut harness);
+    let results = harness.state().tabs()[0].search.results().unwrap();
+    let found: Vec<u64> = (0..results.len()).filter_map(|i| results.nth(i)).collect();
+    assert!(found.contains(&reference), "{found:?}");
+    let expected = lines
+        .iter()
+        .filter(|l| l.contains(">Region=R1,Site=SITE0001,Equipment=EQ1,Carrier=1<"))
+        .count();
+    assert_eq!(found.len(), expected);
+    screenshot(&mut harness, "objects-references");
+
+    // A reference whose target doesn't exist is flagged.
+    let broken = lines
+        .iter()
+        .enumerate()
+        .find(|(_, l)| {
+            l.contains("<carrierRef>") && {
+                let path = l.trim().trim_start_matches("<carrierRef>");
+                let path = path.trim_end_matches("</carrierRef>");
+                index.find_path(path).unwrap().is_none()
+            }
+        })
+        .map(|(i, _)| i as u64)
+        .expect("the sample has a broken reference");
+    harness.state_mut().tabs_mut()[0].main.want_focus = true;
+    harness.run_steps(1);
+    type_text(&mut harness, &format!("{}G", broken + 1));
+    step_until(&mut harness, "the broken reference check", |app| {
+        status(app) == Some(RefStatus::Missing)
+    });
+    harness.get_by_label("Reference target missing");
+    screenshot(&mut harness, "objects-missing-reference");
+
+    // Find Objects lists matches; picking one goes to it.
+    harness.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::F);
+    harness.run_steps(2);
+    type_text(&mut harness, "Cell=CELL02");
+    press(&mut harness, Key::Enter);
+    step_until(&mut harness, "Find Objects", |app| {
+        app.tabs()[0]
+            .objects
+            .as_ref()
+            .unwrap()
+            .find
+            .results()
+            .is_some_and(|(_, done)| done)
+    });
+    let (hits, _) = harness.state().tabs()[0]
+        .objects
+        .as_ref()
+        .unwrap()
+        .find
+        .results()
+        .unwrap();
+    assert_eq!(
+        hits.len(),
+        text.matches("<Container id=\"CELL02\">").count()
+    );
+    screenshot(&mut harness, "objects-find");
+    let first = index.path(hits[0]).unwrap();
+    harness.get_by_label(first.as_str()).click();
+    harness.run_steps(2);
+    assert_eq!(cursor(&harness), Some(line_of("<Container id=\"CELL02\">")));
+}
+
+#[test]
+fn plain_xml_can_be_indexed_with_generic_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let xml = sample_xml(dir.path(), "inventory.xml", 100_000);
+    let mut harness = harness_with(vec![xml.clone()], Store::in_dir(config.path()));
+    settle(&mut harness);
+    let objects = harness.state().tabs()[0].objects.as_ref().unwrap();
+    assert!(objects.pack.is_none() && objects.can_index());
+    harness.get_by_label("Index objects").click();
+    settle_objects(&mut harness);
+    let index = harness.state().tabs()[0]
+        .objects
+        .as_ref()
+        .unwrap()
+        .index
+        .clone()
+        .unwrap();
+    // Generic rules: every element with an id is an object, classed by its element name.
+    let text = std::fs::read_to_string(&xml).unwrap();
+    assert_eq!(
+        u64::from(index.len()),
+        text.matches(" id=\"").count() as u64
+    );
+    assert_eq!(
+        index.path(3).unwrap(),
+        "Region=R1,Site=SITE0001,Equipment=EQ1,Container=1"
+    );
+    screenshot(&mut harness, "objects-generic");
+
+    // A log file has no object bar.
+    let log = sample_log(dir.path(), "app.log", 50_000);
+    harness.state_mut().open(&log);
+    settle(&mut harness);
+    assert!(
+        !harness.state().tabs()[1]
+            .objects
+            .as_ref()
+            .unwrap()
+            .relevant()
+    );
+}
+
+/// With `MLOG_BIG_XML` (and packs on `MLOG_PACK_PATH`, and `MLOG_BIG_FIND` a pattern): opens
+/// the file, waits for both indexes (reused from the cache in `MLOG_CONFIG_DIR` if there),
+/// then times the object bar while jumping around, and Find Objects.
+#[test]
+#[ignore]
+fn big_objects_timing() {
+    let Some(path) = std::env::var_os("MLOG_BIG_XML") else {
+        return;
+    };
+    let store = Store::default_location();
+    let started = Instant::now();
+    let mut harness = harness_with(vec![PathBuf::from(path)], store);
+    let deadline = Instant::now() + Duration::from_secs(600);
+    loop {
+        harness.step();
+        let tab = &harness.state().tabs()[0];
+        if tab
+            .objects
+            .as_ref()
+            .is_some_and(|o| o.index.is_some() || o.error.is_some())
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "indexes never finished");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let objects = harness.state().tabs()[0].objects.as_ref().unwrap();
+    assert!(objects.error.is_none(), "{:?}", objects.error);
+    let index = objects.index.clone().unwrap();
+    eprintln!(
+        "lines and {} objects ready after {:.1} s",
+        index.len(),
+        started.elapsed().as_secs_f64()
+    );
+    let mut worst = Duration::ZERO;
+    let mut total = Duration::ZERO;
+    for i in 0..50u64 {
+        let rows = harness.state().tabs()[0].file_rows().unwrap();
+        let count = crate::log_view::RowSource::row_count(&rows);
+        let line = count / 50 * i + 7;
+        harness.state_mut().tabs_mut()[0]
+            .main
+            .goto_line(line, &rows);
+        let t = Instant::now();
+        harness.step();
+        worst = worst.max(t.elapsed());
+        total += t.elapsed();
+    }
+    screenshot(&mut harness, "big-objects");
+    eprintln!(
+        "frame after a jump, with the object bar: worst {:.1} ms, mean {:.1} ms",
+        worst.as_secs_f64() * 1000.0,
+        total.as_secs_f64() * 1000.0 / 50.0
+    );
+    if let Some(pattern) = std::env::var_os("MLOG_BIG_FIND") {
+        let tab = &mut harness.state_mut().tabs_mut()[0];
+        let objects = tab.objects.as_mut().unwrap();
+        objects.find.open = true;
+        objects.find.text = pattern.to_string_lossy().into_owned();
+        let notifier: mlog_core::document::Notifier = std::sync::Arc::new(|| {});
+        let t = Instant::now();
+        objects.find.run(&index, &notifier);
+        let mut frames = 0;
+        let mut worst = Duration::ZERO;
+        loop {
+            let f = Instant::now();
+            harness.step();
+            worst = worst.max(f.elapsed());
+            frames += 1;
+            let find = &harness.state().tabs()[0].objects.as_ref().unwrap().find;
+            if find.results().is_some_and(|(_, done)| done) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (hits, _) = harness.state().tabs()[0]
+            .objects
+            .as_ref()
+            .unwrap()
+            .find
+            .results()
+            .unwrap();
+        screenshot(&mut harness, "big-find-objects");
+        eprintln!(
+            "Find Objects: {} listed in {:.2} s over {frames} frames, worst frame {:.1} ms",
+            hits.len(),
+            t.elapsed().as_secs_f64(),
+            worst.as_secs_f64() * 1000.0
+        );
+    }
+}

@@ -1,0 +1,34 @@
+# A pack for the fictional inventory XML that `mlog-gen xml` writes. It shows the pack format
+# (docs/packs.md) and is used by mlog's tests.
+id = "example-inventory"
+schema_version = 1
+name = "Example inventory (mlog-gen)"
+description = "Nested inventory objects: regions, sites, equipment, containers and carriers."
+
+[detect]
+extensions = ["xml", "xml.gz"]
+content = '<inventory xmlns="urn:example:inventory"'
+
+[xml.objects]
+match = { has_attribute = "id" }
+class = { from = "element_name" }
+id = { from = "attribute", name = "id" }
+
+# A <Container> takes its class from its <type> child: Controller, Cell, ...
+[[xml.objects.class_overrides]]
+element = "Container"
+class = { from = "child_text", path = "type" }
+
+# Paths look like Region=R1,Site=SITE0001,Equipment=EQ1,Controller=1,Cell=CELL01
+[xml.path]
+format = "{class}={id}"
+separator = ","
+
+# Elements whose text is the path of another object.
+[[xml.references]]
+elements = ["*Ref", "reservedBy"]
+
+[[highlighters]]
+pattern = "<operState>DISABLED</operState>"
+mode = "fixed"
+background = "#5a2626"

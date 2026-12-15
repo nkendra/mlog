@@ -2,10 +2,12 @@
 //!
 //! The files are `settings.toml` in the platform config folder and `state.toml` in its data
 //! folder (on macOS both are `~/Library/Application Support/mlog`). `MLOG_CONFIG_DIR` puts
-//! both in one folder instead, for tests and portable setups.
+//! both in one folder instead, for tests and portable setups. Packs may go in `packs` in the
+//! config folder, and object indexes are kept in the platform cache folder.
 
 use std::path::{Path, PathBuf};
 
+use mlog_core::pack::Packs;
 use mlog_core::settings::{self, AppState, Settings};
 
 /// Where to load and save. A store with no paths keeps everything in memory (tests).
@@ -13,6 +15,10 @@ use mlog_core::settings::{self, AppState, Settings};
 pub struct Store {
     pub settings: Option<PathBuf>,
     pub state: Option<PathBuf>,
+    /// The `packs` folder in the config folder.
+    pub packs: Option<PathBuf>,
+    /// Where object indexes are kept.
+    pub cache: Option<PathBuf>,
 }
 
 impl Store {
@@ -25,6 +31,8 @@ impl Store {
             Some(dirs) => Store {
                 settings: Some(dirs.config_dir().join("settings.toml")),
                 state: Some(dirs.data_local_dir().join("state.toml")),
+                packs: Some(dirs.config_dir().join("packs")),
+                cache: Some(dirs.cache_dir().to_path_buf()),
             },
             None => Store::default(),
         }
@@ -34,6 +42,36 @@ impl Store {
         Store {
             settings: Some(dir.join("settings.toml")),
             state: Some(dir.join("state.toml")),
+            packs: Some(dir.join("packs")),
+            cache: Some(dir.join("cache")),
+        }
+    }
+
+    /// Folders to look for packs in: the settings' `[packs] paths`, then `MLOG_PACK_PATH`,
+    /// then the `packs` folder.
+    pub fn pack_paths(&self, settings: &Settings) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = settings
+            .packs
+            .paths
+            .iter()
+            .map(|p| expand_home(p))
+            .collect();
+        if let Some(extra) = std::env::var_os("MLOG_PACK_PATH") {
+            paths.extend(std::env::split_paths(&extra).filter(|p| !p.as_os_str().is_empty()));
+        }
+        paths.extend(self.packs.clone());
+        paths
+    }
+
+    pub fn discover_packs(&self, settings: &Settings) -> Packs {
+        Packs::discover(&self.pack_paths(settings))
+    }
+
+    /// Where object indexes are kept.
+    pub fn objects_cache(&self) -> PathBuf {
+        match &self.cache {
+            Some(dir) => dir.join("objects"),
+            None => std::env::temp_dir().join("mlog-objects"),
         }
     }
 
@@ -77,6 +115,16 @@ impl Store {
             None => Ok(()),
         }
     }
+}
+
+/// `~/x` to the home folder's `x`.
+pub fn expand_home(path: &Path) -> PathBuf {
+    if let Ok(rest) = path.strip_prefix("~")
+        && let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+    {
+        return home.join(rest);
+    }
+    path.to_path_buf()
 }
 
 /// Monospace fonts this system has, as (name, file).

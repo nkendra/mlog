@@ -176,24 +176,47 @@ Dependencies point one way: `mlog` → `mlog-ai` → `mlog-core`. Nothing depend
 
 ### 5.4 XML object index
 
-- **Indexing.** One streaming pass (`quick-xml`), shared with record indexing and gzip, records
-  each object's start and end offsets, parent, depth, class (interned) and id.
-  - Roughly 40 bytes per object, so 4 million objects take about 160 MB.
-  - The index is saved in mlog's cache directory, keyed by file identity, so reopening is
-    instant.
+`objects` (rules from `pack`, section 8; pack format in `packs.md`).
+
+- **Indexing.** One pass with a small tag scanner written for the job (D22). It reads start and
+  end tags and the attributes of start tags, and skips comments, CDATA, processing instructions
+  and DOCTYPE. It keeps the text of an element only when a class override needs it. It assumes
+  well-formed XML. It runs after line indexing, on its own thread, reading 4 MiB at a time;
+  both passes are disk-bound on a file larger than memory, so running them one after the other
+  is no slower than together. Memory stays small (16 MB peak for 54M objects): records are
+  buffered 64K at a time, and the end offset of an object already written is patched in place.
+- **On disk (D21).** An index is three files in the cache folder ("Index files" in `packs.md`),
+  named from a hash of the file's path and a hash of its length, modification time, the rules
+  and the format version:
+  - `.rec`: 24 bytes per object, in document order. Start and end offsets (40 bits each, so
+    files up to 1 TiB), the id's place in `.ids` (40 bits) and its length (16 bits), the
+    parent's number (32 bits), the class (16 bits) and the depth (8 bits).
+  - `.ids`: every id, one after another.
+  - `.meta`: TOML with counts, class names and what the index was built from. Written last, so
+    an index with a `.meta` is complete. An index for the same path with other contents or
+    rules is deleted when a new one is built.
+  - 54M objects take 1.2 GiB of records and 1 GiB of ids. They're read through a block cache
+    (32 MiB), like the file itself, never loaded whole.
 - **Lookup.**
-  - A hash of each object's path (for example a 3GPP DN) maps to the object, for exact lookup.
-  - Pattern search over paths: `*` within one component, `**` across any number of components.
-  - Class and attribute queries.
-- **Breadcrumb.** For any byte offset, find the innermost containing object and show its path.
-- **References.**
-  - Attributes matching a pack's reference patterns, whose values parse as paths, become links.
-  - "Find references" is a literal search for the object's path.
-  - References to missing targets are flagged.
-- **Rules come from packs** (section 8.2). Without a pack, mlog falls back to a generic
-  breadcrumb of element names plus their `id` or `name` attributes.
+  - *At an offset* (the breadcrumb): binary search for the last object starting at or before
+    the offset, then up its parents to the first one that contains it.
+  - *Path patterns:* `*` and `?` within a component, `**` across components; matching the end of
+    a path unless anchored. A single sequential pass over the records runs an NFA over the
+    components (a bitmask of states per depth). When no state is left alive below an object, its
+    whole subtree is skipped by a binary search for its end, so an anchored pattern looks at a
+    few thousand objects out of 54M. When the format is `{class}<literal>{id}`, the class part
+    is decided per class number before the pass, and ids are read only for objects whose class
+    can match.
+  - *Exact paths* (references) use the same search, anchored, stopping at the first hit. No
+    hash table is kept; a lookup takes about 60 ms on 54M objects.
+  - Classes match with or without a prefix that a class override strips (references often keep
+    it).
+- **Breadcrumb, references, Find Objects** are in the GUI (section 6).
+- **Not yet:** class and attribute queries beyond path patterns, an object tree with counts per
+  class, a detail pane, a whole-file check of references, and removing indexes for files that
+  are gone.
 - **Columns.** Attribute extraction for tables and plugins runs in parallel, and the extracted
-  columns are cached.
+  columns are cached (M9).
 
 ### 5.5 Other engine modules
 
@@ -267,6 +290,22 @@ through a `Notifier` callback (`Box<dyn Fn() + Send + Sync>`), which the GUI wir
   with `skrifa` before egui sees it, because egui panics on a font it can't parse.
 - **Saving.** Settings are saved a second after they stop changing. State is saved every 5
   seconds if it changed, when the window is asked to close, and when the app is dropped.
+- **Objects.** When a file opens, its tab picks a pack from its name and first 64 KiB. If the
+  pack has XML rules, the object index is opened from the cache or built once the lines are
+  indexed, with a progress bar. An XML file without a pack gets an "Index objects" button
+  (generic rules).
+  - *The bar above the main view* shows the path of the object at the cursor (or the top line).
+    Each component is a link to its object. A path too long for the bar loses components on the
+    left, behind a "…" that shows the whole path on hover.
+  - *References:* on a line whose element holds a reference, the target is looked up in the
+    background when the cursor arrives. The bar then shows "Go to reference" or "Reference
+    target missing".
+  - *Find References* runs a text search for the current object's path, so the results fill
+    the filtered view.
+  - *Find Objects* (Cmd+Shift+F) is a window: a path pattern, From top and ignore-case toggles,
+    and a virtualized list of up to 1M matching paths (with the total count), filled while the
+    search runs. Clicking a path goes to the object. Long paths keep their end.
+  - *Pack highlighters* apply after the user's own.
 
 ## 7. Tables: CSV and TSV (M9)
 
@@ -297,12 +336,12 @@ through a `Notifier` callback (`Box<dyn Fn() + Send + Sync>`), which the GUI wir
 
 ### 8.2 Pack format (`mlog-pack.toml`)
 
-A sketch of the 3GPP bulk CM pack, which lives in `nkendra/mlog-3gpp`:
+The full format is in `packs.md`. The generic 3GPP Bulk CM pack in `nkendra/mlog-3gpp` looks
+like this:
 
 ```toml
 id = "3gpp-bulkcm"
 schema_version = 1
-min_mlog_version = "0.2.0"
 skill = "3gpp-bulkcm"                     # Claude Code skill for files this pack matches
 
 [detect]
@@ -316,31 +355,33 @@ id    = { from = "attribute", name = "id" }
 
 [[xml.objects.class_overrides]]           # VsDataContainer takes its class from vsDataType
 element = "VsDataContainer"
-class   = { from = "child_text", path = "attributes/vsDataType" }
+class   = { from = "child_text", path = "attributes/vsDataType", strip_prefix = "vsData" }
 
 [xml.path]                                # DN: Class=id pairs joined by commas
 format    = "{class}={id}"
 separator = ","
 
-[[xml.references]]                        # attribute values that are DNs of other objects
-attributes = ["*Ref"]
+[[xml.references]]                        # elements whose text is the DN of another object
+elements = ["*Ref", "*RefList", "reservedBy"]
 ```
 
-A vendor pack sets `extends = "3gpp-bulkcm"` and adds reference attributes, checks,
-highlighters and its own skill. The schema is versioned. `mlog packs check` validates a pack:
-the TOML, regexes, referenced files, and detection against sample files.
+A vendor pack sets `extends = "3gpp-bulkcm"` and adds references, checks (M8), highlighters
+and its own skill. The schema is versioned. `mlog packs check` validates a pack (the TOML, its
+regexes and rules) and reports which sample files it detects.
 
 ### 8.3 Discovery and setup
 
-- **Config.** `config.toml` in the platform config directory lists pack paths:
-  `[packs] paths = ["~/work/<team>-mlog-packs"]`. `MLOG_PACK_PATH` adds more paths. A personal
-  `<config dir>/packs/` is searched last.
-- **Scanning.** mlog finds every `mlog-pack.toml` under those paths. If two packs share an id,
-  the first path wins and mlog shows a warning. A Packs settings page shows each pack, where it
-  came from, and any errors.
-- **`mlog packs add <path or git URL>`.** Writes the config entry. Given a URL, it first clones
-  the repo into mlog's packs directory using your existing git credentials. `mlog packs update`
-  pulls the latest version. The command also prints the Claude Code setup command.
+- **Paths.** `settings.toml` lists pack folders: `[packs] paths = ["~/work/<team>-mlog-packs"]`.
+  `MLOG_PACK_PATH` adds more, and `packs` in the config folder is searched last.
+- **Scanning.** mlog finds every `mlog-pack.toml` up to four levels under those folders, at
+  start and when asked (Settings > Look again). If two packs share an id, the first one found
+  wins and the other is reported. Settings lists the folders, the packs and any problems;
+  `mlog packs list` prints the same.
+- **Choosing.** Of the packs that detect a file, the one with the longest `extends` chain wins.
+- **Later: `mlog packs add <path or git URL>`.** Writes the settings entry. Given a URL, it
+  first clones the repo into mlog's packs folder using your existing git credentials.
+  `mlog packs update` pulls the latest version, and `mlog packs init` starts a new pack. The
+  command also prints the Claude Code setup command.
 - **Claude Code.** Each pack repo is also a Claude Code plugin and its own marketplace. Run
   `claude plugin marketplace add <clone path>`, then install the plugin. A marketplace added from
   a local folder loads in place, so one `git pull` updates mlog and Claude Code together.
@@ -542,6 +583,9 @@ possible without a rewrite:
 | D18 | macOS first; Linux and Windows kept possible. | The user's platform; portability rules avoid a rewrite. |
 | D19 | Our own chunked search engine on `regex::bytes`, not `grep-searcher`. | It matched `rg` counts, ran faster than `rg` on cached files (parallel parts) and at disk speed otherwise, and fits checkpoint-aligned parts, inverted ranges and early stops directly. |
 | D20 | Search results as compact `LineSet`s (array or bitmap per 65,536 lines). | A search can match most of a billion lines; a `Vec<u64>` would need gigabytes. |
+| D21 | The object index on disk in the cache folder, 24 bytes per object plus ids, read through a block cache; no path hash table. | A real export has 54M objects: 2.2 GiB, too much for memory. Pattern search with subtree skipping answers exact lookups in about 60 ms, so a hash table isn't needed. The index is derived data, so the cache folder suits it, unlike the gzip copy (D13). |
+| D22 | Our own XML tag scanner for the object index, not `quick-xml`. | It only needs tags, attributes and an occasional text, and reads 1.1 GiB/s with 16 MB of memory. Object boundaries need byte offsets, which a tag scanner gives directly. |
+| D23 | Find Objects in its own window listing paths, not in the filtered view. | The filtered view lists lines; object results are best read as paths. Find References does fill the filtered view, as a text search. |
 
 ## 14. Dependencies
 
@@ -552,7 +596,7 @@ Candidates. Check the current version and API with the compiler and docs when ad
 | GUI | `eframe`, `egui` |
 | Byte search, regex | `memchr`, `regex`, `grep-searcher`, `grep-regex` |
 | Parallelism, channels | `rayon`, `std::sync::mpsc` (crossbeam-channel only if select is needed) |
-| XML, JSON, CSV | `quick-xml`, `serde_json`, `csv-core` (tests: `csv`) |
+| XML, JSON, CSV | own tag scanner for objects (D22); `quick-xml` if a full parser is needed; `serde_json`, `csv-core` (tests: `csv`) |
 | gzip | `flate2` (v2 needs zlib's raw inflate API) |
 | Encodings | `encoding_rs`, `chardetng` |
 | Config | `serde`, `toml`, `directories` |

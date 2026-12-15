@@ -12,11 +12,13 @@ use mlog_core::decode::Encoding;
 use mlog_core::document::Notifier;
 use mlog_core::gzip;
 use mlog_core::highlight::{Highlighters, Rule};
+use mlog_core::pack::Packs;
 use mlog_core::settings::{AppState, Settings};
 
 use crate::config::Store;
 use crate::format;
 use crate::log_view::{self, Decor, Highlight, RowSource, ViewStyle};
+use crate::objects_ui::{self, BarAction};
 use crate::search_ui;
 use crate::settings_ui::{self, Applied};
 use crate::tab::Tab;
@@ -27,6 +29,8 @@ const RELOAD: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::
 const GOTO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::L);
 const SEARCH: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
 const SETTINGS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
+const FIND_OBJECTS: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::F);
 /// How often remembered state is saved while running (it is also saved on exit).
 const STATE_SAVE_EVERY: Duration = Duration::from_secs(5);
 /// Recent files shown in the menu.
@@ -57,6 +61,9 @@ pub struct MlogApp {
     compiled_rules: Vec<Rule>,
     settings_open: bool,
     highlighters_open: bool,
+    /// Packs found on the pack paths.
+    packs: Packs,
+    objects_cache: PathBuf,
 }
 
 /// At most one dialog is open at a time.
@@ -79,6 +86,8 @@ impl MlogApp {
         let repaint = ctx.clone();
         let (settings, problem) = store.load_settings();
         let state = store.load_state();
+        let packs = store.discover_packs(&settings);
+        let objects_cache = store.objects_cache();
         let mut app = MlogApp {
             tabs: Vec::new(),
             active: 0,
@@ -97,6 +106,8 @@ impl MlogApp {
             state_saved: Instant::now(),
             settings_open: false,
             highlighters_open: false,
+            packs,
+            objects_cache,
         };
         if let Some(problem) = settings_ui::apply(ctx, &app.settings, &mut app.applied) {
             app.error(problem);
@@ -285,6 +296,10 @@ impl MlogApp {
         if ui.input_mut(|i| i.consume_shortcut(&RELOAD)) {
             self.reload();
         }
+        // Before Cmd+F, which would otherwise take Cmd+Shift+F too.
+        if ui.input_mut(|i| i.consume_shortcut(&FIND_OBJECTS)) {
+            self.open_find_objects();
+        }
         if ui.input_mut(|i| i.consume_shortcut(&SEARCH))
             && let Some(tab) = self.active_tab()
         {
@@ -307,6 +322,24 @@ impl MlogApp {
                 self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
             }
         }
+    }
+
+    /// Opens Find Objects for the active tab, or says why it can't.
+    fn open_find_objects(&mut self) {
+        let Some(tab) = self.active_tab() else { return };
+        let message = match &mut tab.objects {
+            Some(objects) if objects.index.is_some() => {
+                objects.find.open = true;
+                objects.find.focus = true;
+                return;
+            }
+            Some(objects) if objects.progress().is_some() => "The objects are still being indexed",
+            Some(objects) if objects.xml_like => {
+                "Index the objects first: click Index objects above the view"
+            }
+            _ => "Find Objects works on XML files",
+        };
+        tab.set_message(message);
     }
 
     fn reload(&mut self) {
@@ -436,6 +469,30 @@ impl MlogApp {
                 text: String::new(),
                 focus: true,
             });
+        }
+        let objects = self.tabs.get(self.active).and_then(|t| t.objects.as_ref());
+        let indexed = objects.is_some_and(|o| o.index.is_some());
+        let can_index = objects.is_some_and(|o| o.can_index());
+        if ui
+            .add_enabled(
+                indexed,
+                egui::Button::new("Find Objects…")
+                    .shortcut_text(ui.ctx().format_shortcut(&FIND_OBJECTS)),
+            )
+            .clicked()
+        {
+            self.open_find_objects();
+        }
+        if ui
+            .add_enabled(can_index, egui::Button::new("Index Objects"))
+            .on_hover_text("Find the objects in this XML file with generic rules")
+            .clicked()
+            && let Some(o) = self
+                .tabs
+                .get_mut(self.active)
+                .and_then(|t| t.objects.as_mut())
+        {
+            o.index_generic();
         }
         ui.separator();
         if ui.button("Highlighters…").clicked() {
@@ -914,7 +971,11 @@ fn gzip_prompt(ui: &mut Ui, prompt: &GzipPrompt) -> Option<DialogAction> {
 struct Requests {
     toggle_follow: bool,
     open_goto: bool,
+    find_objects: bool,
 }
+
+/// Height of the bar above the main view that shows the object at the cursor.
+const OBJECT_BAR: f32 = 24.0;
 
 impl MlogApp {
     /// The active tab's views: main view with its overview bar and Quick Find bar, and below
@@ -927,6 +988,7 @@ impl MlogApp {
             notifier,
             state,
             highlighters,
+            settings,
             ..
         } = self;
         let active = *active;
@@ -934,7 +996,11 @@ impl MlogApp {
         let Some(tab) = tabs.get_mut(active) else {
             return requests;
         };
-        let decor = decor_for(tab, highlighters);
+        let pack_highlighters = tab
+            .objects
+            .as_mut()
+            .and_then(|o| o.highlighters(&settings.highlighters));
+        let decor = decor_for(tab, pack_highlighters.as_ref().unwrap_or(highlighters));
 
         egui::Panel::bottom("filtered")
             .resizable(true)
@@ -1012,7 +1078,49 @@ impl MlogApp {
                     ui.centered_and_justified(|ui| ui.label("Starting…"));
                     return;
                 };
-                let full = ui.available_rect_before_wrap();
+                let mut full = ui.available_rect_before_wrap();
+                if let Some(objects) = tab.objects.as_mut().filter(|o| o.relevant())
+                    && let Some(doc) = &tab.doc
+                {
+                    let (bar_rect, rest) = full.split_top_bottom_at_y(full.top() + OBJECT_BAR);
+                    full = rest;
+                    let snapshot = doc.snapshot();
+                    let line = tab
+                        .main
+                        .cursor
+                        .unwrap_or_else(|| tab.main.viewport.first_row());
+                    let text = snapshot
+                        .lines(line, 1, 64 * 1024)
+                        .ok()
+                        .and_then(|mut l| l.pop())
+                        .map(|l| (line, l.text));
+                    ui.painter()
+                        .rect_filled(bar_rect, 0.0, ui.visuals().panel_fill);
+                    let action = ui
+                        .scope_builder(
+                            egui::UiBuilder::new().max_rect(bar_rect.shrink2(Vec2::new(6.0, 1.0))),
+                            |ui| objects_ui::breadcrumb_bar(ui, objects, &snapshot, text, notifier),
+                        )
+                        .inner;
+                    match action {
+                        Some(BarAction::Jump(offset)) => tab.jump_to_offset(offset),
+                        Some(BarAction::FindReferences { regex, path }) => {
+                            tab.search.set_query(&mlog_core::search::Query {
+                                pattern: regex,
+                                mode: mlog_core::search::Mode::Regex,
+                                ignore_case: false,
+                                invert: false,
+                            });
+                            if tab.search.run(notifier.clone()) {
+                                tab.filtered.reset();
+                                tab.set_message(format!("Finding references to {path}"));
+                            }
+                        }
+                        Some(BarAction::Message(message)) => tab.set_message(message),
+                        Some(BarAction::OpenFind) => requests.find_objects = true,
+                        None => {}
+                    }
+                }
                 let quick_height = if tab.quick.open { 30.0 } else { 0.0 };
                 let (top, quick_rect) = full.split_top_bottom_at_y(full.bottom() - quick_height);
                 let (view_rect, overview_rect) =
@@ -1116,6 +1224,7 @@ impl eframe::App for MlogApp {
             self.shortcuts(ui);
         }
         for tab in &mut self.tabs {
+            tab.setup_objects(&self.packs, &self.objects_cache);
             tab.update();
         }
         // While decompressing, refresh the progress a few times a second.
@@ -1164,6 +1273,9 @@ impl eframe::App for MlogApp {
             if requests.toggle_follow {
                 self.toggle_follow();
             }
+            if requests.find_objects {
+                self.open_find_objects();
+            }
             if requests.open_goto {
                 self.dialog = Some(Dialog::GotoLine {
                     text: String::new(),
@@ -1188,7 +1300,20 @@ impl MlogApp {
                 &mut self.settings_open,
                 &mut self.settings,
                 saved_in.as_deref(),
+                &self.packs,
             );
+            if response.add_pack_folder
+                && let Some(dir) = rfd::FileDialog::new()
+                    .set_title("Choose a folder with packs")
+                    .pick_folder()
+                && !self.settings.packs.paths.contains(&dir)
+            {
+                self.settings.packs.paths.push(dir);
+                self.rescan_packs();
+            }
+            if response.rescan_packs {
+                self.rescan_packs();
+            }
             if response.pick_font_file
                 && let Some(path) = rfd::FileDialog::new()
                     .set_title("Choose a monospace font")
@@ -1208,6 +1333,31 @@ impl MlogApp {
                 &mut self.settings.highlighters,
             );
         }
+        if let Some(tab) = self.tabs.get_mut(self.active)
+            && let Some(objects) = &mut tab.objects
+        {
+            let title = tab
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if let Some(offset) = objects_ui::find_window(ctx, &title, objects, &self.notifier) {
+                tab.jump_to_offset(offset);
+            }
+        }
+    }
+
+    /// Finds packs again; open files pick theirs again (their indexes are reused if current).
+    fn rescan_packs(&mut self) {
+        self.packs = self.store.discover_packs(&self.settings);
+        for tab in &mut self.tabs {
+            tab.objects = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn packs(&self) -> &Packs {
+        &self.packs
     }
 }
 

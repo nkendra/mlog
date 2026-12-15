@@ -9,10 +9,12 @@ use mlog_core::decode::Encoding;
 use mlog_core::document::{Document, DocumentOptions, FileEvent, Notifier, Snapshot};
 use mlog_core::gzip::{self, JobEvent, Outcome};
 use mlog_core::marks::{Filtered, Marks};
+use mlog_core::pack::{self, Packs};
 use mlog_core::settings::FileState;
 
 use crate::format;
 use crate::log_view::{LogViewState, MAX_LAYOUT_BYTES, Row, RowSource};
+use crate::objects_ui::ObjectsState;
 use crate::search_ui::{FilteredRows, QuickFind, SearchState};
 
 /// How long a status message stays up.
@@ -29,6 +31,8 @@ pub struct Tab {
     pub marks: Arc<Marks>,
     /// The encoding the user chose, if any.
     pub encoding: Option<Encoding>,
+    /// XML objects: set up once the file is open (see `setup_objects`).
+    pub objects: Option<ObjectsState>,
     /// The snapshot generation the views were set up for. A reload starts a new one.
     generation: u64,
     pub gunzip: Option<Gunzip>,
@@ -97,6 +101,7 @@ impl Tab {
             quick: QuickFind::default(),
             marks: Arc::default(),
             encoding: None,
+            objects: None,
             generation: 0,
             gunzip,
             message: None,
@@ -141,6 +146,14 @@ impl Tab {
                 self.marks = Arc::default();
                 self.set_message("Marks cleared: the file was rewritten");
             }
+            // The object index was for the old content; detect and index again.
+            self.objects = None;
+        }
+        if let Some(objects) = &mut self.objects
+            && let Some(doc) = &self.doc
+        {
+            let lines_done = !doc.status().indexing;
+            objects.update(&self.path, lines_done, &self.notifier);
         }
         if let Some(session) = &mut self.search.session {
             session.update(&snapshot);
@@ -157,6 +170,43 @@ impl Tab {
                     }
                 }
             }
+        }
+    }
+
+    /// Finds the file's pack and sets up its objects, once the file is complete (not while
+    /// it is being decompressed).
+    pub fn setup_objects(&mut self, packs: &Packs, cache_dir: &Path) {
+        if self.objects.is_some()
+            || self.doc.is_none()
+            || self
+                .gunzip
+                .as_ref()
+                .is_some_and(|g| g.state == GunzipState::Running)
+        {
+            return;
+        }
+        let mut sample = vec![0u8; pack::DETECT_SAMPLE];
+        let n = std::fs::File::open(&self.path)
+            .and_then(|mut f| {
+                use std::io::Read;
+                f.read(&mut sample)
+            })
+            .unwrap_or(0);
+        sample.truncate(n);
+        let pack = packs.for_file(&self.path, &sample).cloned().map(Arc::new);
+        self.objects = Some(ObjectsState::new(pack, &sample, cache_dir.to_path_buf()));
+    }
+
+    /// Shows the line holding byte `offset` in the main view.
+    pub fn jump_to_offset(&mut self, offset: u64) {
+        let Some(doc) = &self.doc else { return };
+        match doc.snapshot().line_at_offset(offset) {
+            Ok(Some(line)) => {
+                self.main.jump_to_row(line);
+                self.main.want_focus = true;
+            }
+            Ok(None) => self.set_message("That part of the file isn't indexed yet"),
+            Err(err) => self.set_message(format!("Can't read the file: {err}")),
         }
     }
 
@@ -361,6 +411,8 @@ impl Tab {
         let doc = Document::open(&self.path, options, self.notifier.clone())?;
         let line = self.main.cursor;
         self.doc = Some(doc);
+        // Detect the pack again (packs may have changed) and check the index is current.
+        self.objects = None;
         self.generation = 0;
         self.main.reset();
         self.filtered.reset();

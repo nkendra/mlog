@@ -7,6 +7,7 @@ use eframe::egui::{
     self, FontData, FontDefinitions, FontFamily, FontId, RichText, Spacing, Ui, Vec2,
 };
 use mlog_core::highlight::{Rgb, Rule};
+use mlog_core::pack::Packs;
 use mlog_core::search::Mode;
 use mlog_core::settings::{Density, Settings, Theme};
 
@@ -107,6 +108,8 @@ pub fn read_font(path: &Path) -> Result<Vec<u8>, String> {
 #[derive(Default)]
 pub struct SettingsResponse {
     pub pick_font_file: bool,
+    pub add_pack_folder: bool,
+    pub rescan_packs: bool,
 }
 
 pub fn settings_window(
@@ -114,6 +117,7 @@ pub fn settings_window(
     open: &mut bool,
     settings: &mut Settings,
     saved_in: Option<&Path>,
+    packs: &Packs,
 ) -> SettingsResponse {
     let mut out = SettingsResponse::default();
     egui::Window::new("Settings")
@@ -205,6 +209,9 @@ pub fn settings_window(
                     );
                     ui.end_row();
                 });
+            ui.add_space(6.0);
+            ui.separator();
+            packs_section(ui, settings, packs, &mut out);
             if let Some(path) = saved_in {
                 ui.add_space(8.0);
                 ui.label(
@@ -357,5 +364,51 @@ fn colour_choice(ui: &mut Ui, label: &str, value: &mut Option<Rgb>, default: Rgb
     } else {
         // Keep the row's columns lined up.
         ui.add_space(ui.spacing().interact_size.x);
+    }
+}
+
+/// The pack folders, the packs found and any problems with them.
+fn packs_section(ui: &mut Ui, settings: &mut Settings, packs: &Packs, out: &mut SettingsResponse) {
+    ui.horizontal(|ui| {
+        ui.strong("Packs");
+        ui.label(
+            RichText::new("rules for particular file formats, found in these folders")
+                .weak()
+                .small(),
+        );
+    });
+    let mut remove = None;
+    for (i, path) in settings.packs.paths.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.monospace(path.display().to_string());
+            if ui.small_button("Remove").clicked() {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove {
+        settings.packs.paths.remove(i);
+        out.rescan_packs = true;
+    }
+    ui.horizontal(|ui| {
+        out.add_pack_folder |= ui.button("Add folder…").clicked();
+        out.rescan_packs |= ui
+            .button("Look again")
+            .on_hover_text("Find packs again, after adding or changing one")
+            .clicked();
+    });
+    if packs.packs.is_empty() {
+        ui.label(RichText::new("No packs found.").weak());
+    }
+    for pack in &packs.packs {
+        ui.label(format!("{}  ({})", pack.title(), pack.id))
+            .on_hover_text(pack.dir.display().to_string());
+    }
+    for problem in &packs.problems {
+        ui.label(
+            RichText::new(problem)
+                .color(ui.visuals().warn_fg_color)
+                .small(),
+        );
     }
 }
