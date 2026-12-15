@@ -212,15 +212,27 @@ through a `Notifier` callback (`Box<dyn Fn() + Send + Sync>`), which the GUI wir
 ## 6. GUI (`mlog`)
 
 - **Custom `LogView` scroller.** egui positions are `f32`. At 16 px per row, 10M rows is
-  1.6e8 px, where `f32` spacing is already 16 px, a whole row. So `LogView` keeps the top line
-  as a `u64` and the scrollbar position as an `f64`, renders only the visible rows, and maps the
-  mouse wheel, keys and scrollbar to line deltas. The table view reuses it.
-- **Long lines.** Lay out at most 64 KiB of any visible line, with a "truncated (N MB)" marker.
-  The detail pane shows the full content.
+  1.6e8 px, where `f32` spacing is already 16 px, a whole row. So `LogView` keeps its position
+  in rows as an `f64` (`mlog_core::view::Viewport`), renders only the visible rows, paints its
+  own scrollbars, and maps the mouse wheel, keys and scrollbar to row deltas. Rows come from a
+  `RowSource`: every line for the main view, matching lines for the filtered view. The table
+  view will reuse it.
+- **Long lines.** Lay out at most 64 KiB of any visible line, with a "truncated" marker that
+  gives the full size. The detail pane shows the full content. A line longer than 2,000
+  characters is laid out only around the visible columns (plus a margin), so a screen of very
+  long lines costs no more than a screen of short ones. This assumes one column per character,
+  which holds for the monospace font except for wide characters such as CJK.
+- **Selection.** Text positions are (row, character index); hit-testing uses the laid-out
+  galleys. Copy takes the selection, or the current line when nothing is selected, and refuses
+  more than 64 MiB or a line cut for display, saying why.
 - **Layout.** Tabs. Each tab has a main view, a search bar and a filtered view. There's an
   overview bar (matches and marks), a detail pane, a findings panel, and dialogs.
-- **Keyboard-first.** Use `Modifiers::command`, which is Cmd on macOS and Ctrl elsewhere.
-- **Layout cache.** Cache the text layout (galleys) of visible lines.
+- **Keyboard-first.** Use `Modifiers::command`, which is Cmd on macOS and Ctrl elsewhere. A
+  view with focus locks the arrow keys, so they move the current line instead of moving focus.
+- **Layout cache.** epaint caches galleys between frames; a view lays out only its visible
+  rows.
+- **View logic in the engine.** `mlog_core::view` holds the scroll position, vi-style counts
+  and selections, so they are unit-tested without a GUI.
 
 ## 7. Tables: CSV and TSV (M9)
 
@@ -463,8 +475,11 @@ possible without a rewrite:
 - **gzip:** reads from checkpoints compared byte for byte with a full decompression.
 - **Benchmarks** (`criterion` plus `mlog-gen` fixtures in `testdata/generated/`): indexing,
   search, random access, first-screen latency. Results go in `docs/benchmarks.md`.
-- **GUI:** kept thin, so most logic is tested in the engine. `egui_kittest` is a candidate for
-  interaction smoke tests.
+- **GUI:** kept thin, so most logic is tested in the engine. `egui_kittest` drives the real app
+  off-screen: it opens files, sends keys, clicks buttons and checks the state
+  (`crates/mlog/src/ui_tests.rs`). The tests render only when `MLOG_SCREENSHOTS=<dir>` is set,
+  which also saves a PNG of each checked state; without it they need no GPU. An ignored test,
+  `first_screen_latency`, measures a big file given by `MLOG_BIG_FILE`.
 - **Claude features:** query-layer unit tests, plus a small eval set of sample files with known
   issues for comparing skill and prompt changes.
 - **Real data** stays out of this repo, in `testdata/private/` or the internal repo.

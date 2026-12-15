@@ -124,6 +124,38 @@ is opened.
 | Random line fetched warm in under 1 ms | 7.8 µs |
 | A 2 GB `.gz` readable while it decompresses | Yes; fully decompressed in 2.5 s |
 
+## M2 results (2026-12-14)
+
+### A real 56.6 GiB export
+
+A pretty-printed XML export (a real file kept out of the repo), 60,782,749,732 bytes:
+
+| Measure | Result |
+|---|---|
+| Lines | 896,802,832 |
+| Longest line | 1,617 bytes |
+| Indexing (`mlog index`, and in the GUI) | 17.4 s, 3.25 GiB/s: the SSD's read speed, since the file is larger than memory |
+| Index memory | 128 MiB (1 checkpoint per 64 lines, 8 bytes each, plus `Vec` growth slack) |
+| First screen, from opening to rows drawn | 85 ms, including setting up the GPU in the test harness |
+| One frame after a jump anywhere in the file, cold reads | 0.7 ms on average, 4.2 ms at worst (50 jumps) |
+
+Method: `MLOG_BIG_WAIT=1 MLOG_BIG_FILE=<file> cargo test --release -p mlog first_screen --
+--ignored --nocapture`. The test drives the real app off-screen with `egui_kittest`, waits for
+indexing to finish, then jumps to 50 positions spread over the file, timing each frame (fetch
+the rows through the sparse index, lay them out, draw).
+
+The index for a file this size is over the 100 MB engine budget, which was set for a 10 GB,
+100M-line file (16 MiB). Storing checkpoints as deltas would halve it; it isn't needed yet.
+
+### M2 exit criteria
+
+| Criterion | Result |
+|---|---|
+| A 10 GB file shows its first screen in under 200 ms | 85 ms for a 56.6 GiB file |
+| Scrolls smoothly | Only visible rows are fetched and laid out; long lines only around the visible columns |
+| Jump to line is instant | Under 5 ms per frame anywhere in a 56.6 GiB file, cold |
+| `tail -f` keeps up with a writer | Follow mode shows appended lines within one poll (250 ms); tested |
+
 ## Reproducing
 
 ```sh

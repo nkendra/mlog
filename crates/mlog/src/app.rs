@@ -1,0 +1,701 @@
+//! The application: tabs, menus, the status bar, dialogs, and opening files.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use eframe::egui::{
+    self, Align, Align2, Color32, FontId, Id, Key, KeyboardShortcut, Layout, Modifiers, RichText,
+    Ui, Vec2,
+};
+use mlog_core::document::Notifier;
+use mlog_core::gzip;
+
+use crate::format;
+use crate::log_view::{self, RowSource, ViewStyle};
+use crate::tab::Tab;
+
+const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
+const CLOSE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::W);
+const RELOAD: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::R);
+const GOTO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::L);
+const NEXT_TAB: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::CloseBracket);
+const PREV_TAB: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::OpenBracket);
+
+pub struct MlogApp {
+    tabs: Vec<Tab>,
+    active: usize,
+    style: ViewStyle,
+    notifier: Notifier,
+    dialog: Option<Dialog>,
+}
+
+/// At most one dialog is open at a time.
+enum Dialog {
+    Error(String),
+    GotoLine { text: String, focus: bool },
+    Gzip(GzipPrompt),
+}
+
+/// The question asked before decompressing a `.gz`.
+struct GzipPrompt {
+    gz: PathBuf,
+    output: PathBuf,
+    inspection: gzip::Inspection,
+}
+
+impl MlogApp {
+    pub fn new(ctx: &egui::Context, files: Vec<PathBuf>) -> Self {
+        let repaint = ctx.clone();
+        let mut app = MlogApp {
+            tabs: Vec::new(),
+            active: 0,
+            style: ViewStyle {
+                font: FontId::monospace(13.0),
+            },
+            notifier: Arc::new(move || repaint.request_repaint()),
+            dialog: None,
+        };
+        for file in files {
+            app.open(&file);
+        }
+        app
+    }
+
+    /// Opens a file in a new tab, or asks first if it is gzip-compressed.
+    pub fn open(&mut self, path: &Path) {
+        if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
+            self.active = i;
+            return;
+        }
+        match gzip::is_gzip(path) {
+            Ok(true) => self.ask_gzip(path, &gzip::default_output(path)),
+            Ok(false) => match Tab::open(path, self.notifier.clone()) {
+                Ok(tab) => self.add_tab(tab),
+                Err(err) => self.error(format!("Can't open {}: {}", path.display(), err)),
+            },
+            Err(err) => self.error(format!("Can't open {}: {}", path.display(), err)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn tabs(&self) -> &[Tab] {
+        &self.tabs
+    }
+
+    #[cfg(test)]
+    pub fn tabs_mut(&mut self) -> &mut [Tab] {
+        &mut self.tabs
+    }
+
+    #[cfg(test)]
+    pub fn has_dialog(&self) -> bool {
+        self.dialog.is_some()
+    }
+
+    fn add_tab(&mut self, tab: Tab) {
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+    }
+
+    fn ask_gzip(&mut self, gz: &Path, output: &Path) {
+        match gzip::inspect(gz, output) {
+            Ok(inspection) => {
+                self.dialog = Some(Dialog::Gzip(GzipPrompt {
+                    gz: gz.to_path_buf(),
+                    output: output.to_path_buf(),
+                    inspection,
+                }))
+            }
+            Err(err) => self.error(format!("Can't read {}: {}", gz.display(), err)),
+        }
+    }
+
+    fn error(&mut self, message: String) {
+        self.dialog = Some(Dialog::Error(message));
+    }
+
+    fn open_dialog(&mut self) {
+        if let Some(paths) = rfd::FileDialog::new().set_title("Open").pick_files() {
+            for path in paths {
+                self.open(&path);
+            }
+        }
+    }
+
+    fn close_tab(&mut self, i: usize) {
+        if i < self.tabs.len() {
+            self.tabs.remove(i);
+            if self.active >= self.tabs.len() {
+                self.active = self.tabs.len().saturating_sub(1);
+            }
+        }
+    }
+
+    fn active_tab(&mut self) -> Option<&mut Tab> {
+        self.tabs.get_mut(self.active)
+    }
+
+    /// Shortcuts that work anywhere in the window.
+    fn shortcuts(&mut self, ui: &mut Ui) {
+        if ui.input_mut(|i| i.consume_shortcut(&OPEN)) {
+            self.open_dialog();
+        }
+        if ui.input_mut(|i| i.consume_shortcut(&CLOSE)) {
+            self.close_tab(self.active);
+        }
+        if ui.input_mut(|i| i.consume_shortcut(&RELOAD)) {
+            self.reload();
+        }
+        if ui.input_mut(|i| i.consume_shortcut(&GOTO)) && !self.tabs.is_empty() {
+            self.dialog = Some(Dialog::GotoLine {
+                text: String::new(),
+                focus: true,
+            });
+        }
+        if !self.tabs.is_empty() {
+            if ui.input_mut(|i| i.consume_shortcut(&NEXT_TAB)) {
+                self.active = (self.active + 1) % self.tabs.len();
+            }
+            if ui.input_mut(|i| i.consume_shortcut(&PREV_TAB)) {
+                self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+            }
+        }
+    }
+
+    fn reload(&mut self) {
+        if let Some(tab) = self.active_tab()
+            && let Err(err) = tab.reload()
+        {
+            let message = format!("Can't reload {}: {}", tab.path.display(), err);
+            self.error(message);
+        }
+    }
+
+    fn toggle_follow(&mut self) {
+        if let Some(tab) = self.active_tab() {
+            tab.main.follow = !tab.main.follow;
+            let message = if tab.main.follow {
+                "Follow on: the view stays at the end as the file grows"
+            } else {
+                "Follow off"
+            };
+            tab.set_message(message);
+        }
+    }
+
+    fn menu_bar(&mut self, ui: &mut Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui
+                    .add(egui::Button::new("Open…").shortcut_text(ui.ctx().format_shortcut(&OPEN)))
+                    .clicked()
+                {
+                    self.open_dialog();
+                }
+                let has_tab = !self.tabs.is_empty();
+                if ui
+                    .add_enabled(
+                        has_tab,
+                        egui::Button::new("Reload")
+                            .shortcut_text(ui.ctx().format_shortcut(&RELOAD)),
+                    )
+                    .clicked()
+                {
+                    self.reload();
+                }
+                if ui
+                    .add_enabled(
+                        has_tab,
+                        egui::Button::new("Close").shortcut_text(ui.ctx().format_shortcut(&CLOSE)),
+                    )
+                    .clicked()
+                {
+                    self.close_tab(self.active);
+                }
+                ui.separator();
+                if ui.button("Quit").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("View", |ui| {
+                let has_tab = !self.tabs.is_empty();
+                let following = self.tabs.get(self.active).is_some_and(|t| t.main.follow);
+                if ui
+                    .add_enabled(
+                        has_tab,
+                        egui::Button::selectable(following, "Follow").shortcut_text("F"),
+                    )
+                    .clicked()
+                {
+                    self.toggle_follow();
+                }
+                if ui
+                    .add_enabled(
+                        has_tab,
+                        egui::Button::new("Go to Line…")
+                            .shortcut_text(ui.ctx().format_shortcut(&GOTO)),
+                    )
+                    .clicked()
+                {
+                    self.dialog = Some(Dialog::GotoLine {
+                        text: String::new(),
+                        focus: true,
+                    });
+                }
+            });
+        });
+    }
+
+    fn tab_bar(&mut self, ui: &mut Ui) {
+        let mut close = None;
+        ui.horizontal(|ui| {
+            for (i, tab) in self.tabs.iter().enumerate() {
+                let selected = i == self.active;
+                let label = ui
+                    .selectable_label(selected, tab.title())
+                    .on_hover_text(tab.path.display().to_string());
+                if label.clicked() {
+                    self.active = i;
+                }
+                if label.middle_clicked() {
+                    close = Some(i);
+                }
+                if ui.small_button("×").on_hover_text("Close").clicked() {
+                    close = Some(i);
+                }
+                ui.add_space(6.0);
+            }
+        });
+        if let Some(i) = close {
+            self.close_tab(i);
+        }
+    }
+
+    fn status_bar(&mut self, ui: &mut Ui) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            ui.label("No file open");
+            return;
+        };
+        // Fixed-height single line; long text is cut, never wrapped (glogg TODO).
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if tab.main.follow {
+                ui.label(
+                    RichText::new("FOLLOW")
+                        .strong()
+                        .color(ui.visuals().warn_fg_color),
+                );
+            }
+            if let Some(cursor) = tab.main.cursor {
+                ui.label(format!("Line {}", format::count(cursor + 1)));
+            }
+            if let Some(count) = tab.main.typed_count() {
+                ui.label(RichText::new(count.to_string()).monospace());
+            }
+            if let Some(line) = tab.main.pending_goto {
+                ui.label(format!(
+                    "Waiting for line {} to be indexed",
+                    format::count(line + 1)
+                ));
+            }
+            if let Some(message) = tab.message() {
+                ui.label(RichText::new(message).color(ui.visuals().strong_text_color()));
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(tab.status_text()).truncate());
+            });
+        });
+    }
+
+    fn welcome(&mut self, ui: &mut Ui) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() / 3.0);
+            ui.heading("mlog");
+            ui.add_space(8.0);
+            ui.label("Open a file to start: any size, plain or gzip-compressed.");
+            ui.add_space(8.0);
+            if ui.button("Open…").clicked() {
+                self.open_dialog();
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "or drop a file here, or run mlog FILE   ·   {}",
+                    ui.ctx().format_shortcut(&OPEN)
+                ))
+                .weak(),
+            );
+        });
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.dialog else {
+            return;
+        };
+        let mut close = false;
+        let mut action = None;
+        match dialog {
+            Dialog::Error(message) => {
+                egui::Modal::new(Id::unique("error")).show(ctx, |ui| {
+                    ui.set_max_width(460.0);
+                    ui.heading("Something went wrong");
+                    ui.add_space(6.0);
+                    ui.label(message.as_str());
+                    ui.add_space(10.0);
+                    if ui.button("OK").clicked()
+                        || ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape))
+                    {
+                        close = true;
+                    }
+                });
+            }
+            Dialog::GotoLine { text, focus } => {
+                let max = self
+                    .tabs
+                    .get(self.active)
+                    .and_then(|t| t.file_rows())
+                    .map(|r| r.row_count())
+                    .unwrap_or(0);
+                egui::Window::new("Go to line")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 60.0))
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Line:");
+                            let edit = ui.add(
+                                egui::TextEdit::singleline(text)
+                                    .desired_width(160.0)
+                                    .hint_text(format!("1 to {}", format::count(max))),
+                            );
+                            if *focus {
+                                edit.request_focus();
+                                *focus = false;
+                            }
+                            if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                let digits: String =
+                                    text.chars().filter(|c| c.is_ascii_digit()).collect();
+                                if let Ok(line) = digits.parse::<u64>() {
+                                    action = Some(DialogAction::Goto(line.max(1) - 1));
+                                }
+                                close = true;
+                            }
+                        });
+                        if ui.input(|i| i.key_pressed(Key::Escape)) {
+                            close = true;
+                        }
+                    });
+            }
+            Dialog::Gzip(prompt) => {
+                egui::Modal::new(Id::unique("gzip")).show(ctx, |ui| {
+                    ui.set_max_width(520.0);
+                    action = gzip_prompt(ui, prompt);
+                    if action.is_some() {
+                        close = true;
+                    }
+                });
+            }
+        }
+        if close {
+            self.dialog = None;
+        }
+        match action {
+            Some(DialogAction::Goto(line)) => {
+                if let Some(tab) = self.tabs.get_mut(self.active)
+                    && let Some(rows) = tab.file_rows()
+                {
+                    tab.main.goto_line(line, &rows);
+                    tab.main.want_focus = true;
+                }
+            }
+            Some(DialogAction::Decompress { gz, output }) => self.start_gunzip(&gz, &output),
+            Some(DialogAction::OpenExisting(path)) => match Tab::open(&path, self.notifier.clone())
+            {
+                Ok(tab) => self.add_tab(tab),
+                Err(err) => self.error(format!("Can't open {}: {}", path.display(), err)),
+            },
+            Some(DialogAction::Replace { gz, output, remove }) => {
+                for path in &remove {
+                    if let Err(err) = std::fs::remove_file(path)
+                        && err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        self.error(format!("Can't delete {}: {}", path.display(), err));
+                        return;
+                    }
+                }
+                self.start_gunzip(&gz, &output);
+            }
+            Some(DialogAction::ChooseFolder(gz)) => {
+                if let Some(folder) = rfd::FileDialog::new()
+                    .set_title("Decompress into")
+                    .pick_folder()
+                {
+                    let name = gzip::default_output(&gz);
+                    let output = folder.join(name.file_name().unwrap_or_default());
+                    self.ask_gzip(&gz, &output);
+                }
+            }
+            Some(DialogAction::Cancel) | None => {}
+        }
+    }
+
+    fn start_gunzip(&mut self, gz: &Path, output: &Path) {
+        // Inspect again: things may have changed while the prompt was open.
+        let result = gzip::inspect(gz, output).and_then(|inspection| {
+            Tab::decompressing(gz, output, &inspection, self.notifier.clone())
+        });
+        match result {
+            Ok(tab) => self.add_tab(tab),
+            Err(err) => self.error(format!("Can't decompress {}: {}", gz.display(), err)),
+        }
+    }
+
+    fn drag_and_drop(&mut self, ui: &mut Ui) {
+        let (hovering, dropped) = ui.input(|i| {
+            (
+                !i.raw.hovered_files.is_empty(),
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        for path in dropped {
+            self.open(&path);
+        }
+        if hovering {
+            let rect = ui.max_rect();
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                Id::unique("drop"),
+            ));
+            painter.rect_filled(rect, 0.0, Color32::from_black_alpha(160));
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "Drop to open",
+                FontId::proportional(24.0),
+                Color32::WHITE,
+            );
+        }
+    }
+}
+
+enum DialogAction {
+    Goto(u64),
+    Decompress {
+        gz: PathBuf,
+        output: PathBuf,
+    },
+    Replace {
+        gz: PathBuf,
+        output: PathBuf,
+        remove: Vec<PathBuf>,
+    },
+    OpenExisting(PathBuf),
+    ChooseFolder(PathBuf),
+    Cancel,
+}
+
+/// The "open a .gz" question: decompress next to it, elsewhere, or not at all
+/// (`docs/architecture.md`, section 5.1).
+fn gzip_prompt(ui: &mut Ui, prompt: &GzipPrompt) -> Option<DialogAction> {
+    let GzipPrompt {
+        gz,
+        output,
+        inspection,
+    } = prompt;
+    let name = |p: &Path| {
+        p.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let mut action = None;
+    ui.heading(format!("Open {}", name(gz)));
+    ui.add_space(6.0);
+    ui.label(format!(
+        "This file is gzip-compressed. mlog can decompress it to {} in {}, and show the top \
+         while the rest decompresses.",
+        name(output),
+        output
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+    ));
+    ui.add_space(4.0);
+    let size = format!(
+        "{}{}",
+        if inspection.estimate_is_exact {
+            ""
+        } else {
+            "about "
+        },
+        format::bytes(inspection.estimated_len)
+    );
+    let space = inspection.available_space;
+    match space {
+        Some(free) => ui.label(format!(
+            "Size: {size}. Free space: {}.",
+            format::bytes(free)
+        )),
+        None => ui.label(format!("Size: {size}.")),
+    };
+    let short_of_space =
+        space.is_some_and(|free| inspection.estimated_len + inspection.estimated_len / 10 > free);
+    if short_of_space {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "There may not be enough free space here.",
+        );
+    }
+    let partial = gzip::partial_path(output);
+    if let Some(existing) = &inspection.existing_output {
+        ui.add_space(6.0);
+        let verdict = if inspection.existing_output_matches_trailer {
+            "Its size matches the compressed file, so it is very likely a complete copy."
+        } else {
+            "Its size doesn't match the compressed file's record, so it may be incomplete or a \
+             different file (files over 4 GiB or made of several parts can disagree even when \
+             complete)."
+        };
+        ui.label(format!(
+            "{} already exists ({}). {}",
+            name(output),
+            format::bytes(existing.len),
+            verdict
+        ));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.button("Open the existing file").clicked() {
+                action = Some(DialogAction::OpenExisting(output.clone()));
+            }
+            if ui.button("Replace it").clicked() {
+                action = Some(DialogAction::Replace {
+                    gz: gz.clone(),
+                    output: output.clone(),
+                    remove: vec![output.clone(), partial.clone()],
+                });
+            }
+            if ui.button("Choose another folder…").clicked() {
+                action = Some(DialogAction::ChooseFolder(gz.clone()));
+            }
+            if ui.button("Cancel").clicked() {
+                action = Some(DialogAction::Cancel);
+            }
+        });
+    } else if let Some(leftover) = &inspection.leftover_partial {
+        ui.add_space(6.0);
+        ui.label(format!(
+            "{} ({}) was left by an earlier decompression that didn't finish.",
+            name(&partial),
+            format::bytes(leftover.len)
+        ));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.button("Delete it and decompress").clicked() {
+                action = Some(DialogAction::Replace {
+                    gz: gz.clone(),
+                    output: output.clone(),
+                    remove: vec![partial.clone()],
+                });
+            }
+            if ui.button("Choose another folder…").clicked() {
+                action = Some(DialogAction::ChooseFolder(gz.clone()));
+            }
+            if ui.button("Cancel").clicked() {
+                action = Some(DialogAction::Cancel);
+            }
+        });
+    } else {
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.button("Decompress here").clicked() {
+                action = Some(DialogAction::Decompress {
+                    gz: gz.clone(),
+                    output: output.clone(),
+                });
+            }
+            if ui.button("Choose another folder…").clicked() {
+                action = Some(DialogAction::ChooseFolder(gz.clone()));
+            }
+            if ui.button("Cancel").clicked() {
+                action = Some(DialogAction::Cancel);
+            }
+        });
+    }
+    if ui.input(|i| i.key_pressed(Key::Escape)) {
+        action = Some(DialogAction::Cancel);
+    }
+    action
+}
+
+impl eframe::App for MlogApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if self.dialog.is_none() {
+            self.shortcuts(ui);
+        }
+        for tab in &mut self.tabs {
+            tab.update();
+        }
+        // While decompressing, refresh the progress a few times a second.
+        if self.tabs.iter().any(|t| {
+            t.gunzip
+                .as_ref()
+                .is_some_and(|g| g.state == crate::tab::GunzipState::Running)
+        }) {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+        }
+
+        egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
+        if !self.tabs.is_empty() {
+            egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
+        }
+        egui::Panel::bottom("status")
+            .exact_size(24.0)
+            .show(ui, |ui| self.status_bar(ui));
+        let frame = if self.tabs.is_empty() {
+            egui::Frame::central_panel(ui.style())
+        } else {
+            egui::Frame::NONE
+        };
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            let active = self.active;
+            match self.tabs.get_mut(active) {
+                Some(tab) => {
+                    if let Some(rows) = tab.file_rows() {
+                        let response = log_view::show(
+                            ui,
+                            Id::unique(("main", active)),
+                            &mut tab.main,
+                            &rows,
+                            &self.style,
+                        );
+                        if let Some(message) = response.message {
+                            tab.set_message(message);
+                        }
+                        if response.toggle_follow {
+                            self.toggle_follow();
+                        }
+                        if response.open_goto {
+                            self.dialog = Some(Dialog::GotoLine {
+                                text: String::new(),
+                                focus: true,
+                            });
+                        }
+                    } else {
+                        ui.centered_and_justified(|ui| ui.label("Starting…"));
+                    }
+                }
+                None => self.welcome(ui),
+            }
+        });
+        self.drag_and_drop(ui);
+        let ctx = ui.ctx().clone();
+        self.dialogs(&ctx);
+    }
+}

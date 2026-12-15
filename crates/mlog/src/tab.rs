@@ -1,0 +1,300 @@
+//! One open file: its document, its views, and a decompression job if it came from a `.gz`.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use mlog_core::document::{Document, DocumentOptions, FileEvent, Notifier, Snapshot};
+use mlog_core::gzip::{self, JobEvent, Outcome};
+
+use crate::format;
+use crate::log_view::{LogViewState, MAX_LAYOUT_BYTES, Row, RowSource};
+
+/// How long a status message stays up.
+const MESSAGE_TIME: Duration = Duration::from_secs(4);
+
+pub struct Tab {
+    /// The file shown. For a `.gz`, the decompressed output (its final name).
+    pub path: PathBuf,
+    pub doc: Option<Document>,
+    pub main: LogViewState,
+    /// The snapshot generation the views were set up for. A reload starts a new one.
+    generation: u64,
+    pub gunzip: Option<Gunzip>,
+    message: Option<(String, Instant)>,
+    notifier: Notifier,
+}
+
+/// A `.gz` being decompressed for this tab.
+pub struct Gunzip {
+    pub job: gzip::Job,
+    pub compressed_len: u64,
+    pub estimated_len: u64,
+    pub state: GunzipState,
+    started: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum GunzipState {
+    Running,
+    Done { seconds: f64 },
+    Failed(String),
+}
+
+impl Tab {
+    pub fn open(path: &Path, notifier: Notifier) -> io::Result<Tab> {
+        let doc = Document::open(path, DocumentOptions::default(), notifier.clone())?;
+        Ok(Tab::new(path.to_path_buf(), Some(doc), None, notifier))
+    }
+
+    /// A tab for a file being decompressed. The document opens when the partial file exists.
+    pub fn decompressing(
+        gz: &Path,
+        output: &Path,
+        inspection: &gzip::Inspection,
+        notifier: Notifier,
+    ) -> io::Result<Tab> {
+        let job = gzip::Job::start(gz, output, notifier.clone())?;
+        let gunzip = Gunzip {
+            job,
+            compressed_len: inspection.compressed_len,
+            estimated_len: inspection.estimated_len,
+            state: GunzipState::Running,
+            started: Instant::now(),
+        };
+        Ok(Tab::new(output.to_path_buf(), None, Some(gunzip), notifier))
+    }
+
+    fn new(
+        path: PathBuf,
+        doc: Option<Document>,
+        gunzip: Option<Gunzip>,
+        notifier: Notifier,
+    ) -> Tab {
+        Tab {
+            path,
+            doc,
+            main: LogViewState::focused(),
+            generation: 0,
+            gunzip,
+            message: None,
+            notifier,
+        }
+    }
+
+    pub fn title(&self) -> String {
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
+
+    pub fn set_message(&mut self, message: impl Into<String>) {
+        self.message = Some((message.into(), Instant::now()));
+    }
+
+    /// The current status message, if it is still fresh.
+    pub fn message(&self) -> Option<&str> {
+        self.message
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < MESSAGE_TIME)
+            .map(|(m, _)| m.as_str())
+    }
+
+    /// Per-frame housekeeping: decompression events and reloads.
+    pub fn update(&mut self) {
+        self.poll_gunzip();
+        if let Some(doc) = &self.doc {
+            let generation = doc.snapshot().generation;
+            if generation != self.generation {
+                self.generation = generation;
+                self.main.reset();
+            }
+        }
+    }
+
+    fn poll_gunzip(&mut self) {
+        let Some(gunzip) = &mut self.gunzip else {
+            return;
+        };
+        let mut finished = None;
+        for event in gunzip.job.events() {
+            match event {
+                JobEvent::Started { partial } => {
+                    match Document::open(
+                        &partial,
+                        DocumentOptions::default(),
+                        self.notifier.clone(),
+                    ) {
+                        Ok(doc) => self.doc = Some(doc),
+                        Err(err) => gunzip.state = GunzipState::Failed(err.to_string()),
+                    }
+                }
+                JobEvent::Finished(Ok(Outcome::Complete { .. })) => {
+                    if let Some(doc) = &self.doc {
+                        doc.set_path(&gunzip.job.output);
+                        doc.poll_now();
+                    }
+                    let seconds = gunzip.started.elapsed().as_secs_f64();
+                    gunzip.state = GunzipState::Done { seconds };
+                    finished = Some(format!(
+                        "Decompressed {} in {seconds:.1} s",
+                        format::bytes(gunzip.job.written())
+                    ));
+                }
+                JobEvent::Finished(Ok(Outcome::Cancelled)) => {
+                    gunzip.state = GunzipState::Failed("cancelled".into());
+                }
+                JobEvent::Finished(Err(err)) => {
+                    gunzip.state = GunzipState::Failed(err.to_string());
+                }
+            }
+        }
+        if let Some(message) = finished {
+            self.set_message(message);
+        }
+    }
+
+    /// Re-reads the file from scratch, keeping the current line.
+    pub fn reload(&mut self) -> io::Result<()> {
+        if self
+            .gunzip
+            .as_ref()
+            .is_some_and(|g| g.state == GunzipState::Running)
+        {
+            return Ok(()); // the file is still being written; it updates by itself
+        }
+        let doc = Document::open(
+            &self.path,
+            DocumentOptions::default(),
+            self.notifier.clone(),
+        )?;
+        let line = self.main.cursor;
+        self.doc = Some(doc);
+        self.generation = 0;
+        self.main.reset();
+        if let Some(line) = line {
+            self.main.pending_goto = Some(line);
+        }
+        self.set_message("Reloaded");
+        Ok(())
+    }
+
+    /// One-line summary for the status bar: lines, size, encoding, progress.
+    pub fn status_text(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(doc) = &self.doc {
+            let snapshot = doc.snapshot();
+            let status = doc.status();
+            let (lines, scanned) = {
+                let index = snapshot.index.read().unwrap();
+                (index.len(), index.scanned_to())
+            };
+            parts.push(format!("{} lines", format::count(lines)));
+            parts.push(format::bytes(status.file_len));
+            parts.push(snapshot.encoding.encoding.name().to_string());
+            if !snapshot.encoding.encoding.is_supported() {
+                parts.push("not supported yet: shown as UTF-8".into());
+            }
+            if status.indexing && scanned < status.file_len {
+                parts.push(format!(
+                    "indexing {}",
+                    format::percent(scanned, status.file_len)
+                ));
+            }
+            match &status.event {
+                Some(FileEvent::Truncated) => parts.push("file was truncated: reloaded".into()),
+                Some(FileEvent::Replaced) => parts.push("file was replaced: reloaded".into()),
+                Some(FileEvent::Missing) => {
+                    parts.push("file was deleted or moved: showing its last contents".into())
+                }
+                Some(FileEvent::Error(err)) => parts.push(format!("read error: {err}")),
+                None => {}
+            }
+        }
+        if let Some(gunzip) = &self.gunzip {
+            match &gunzip.state {
+                GunzipState::Running => parts.push(format!(
+                    "decompressing {} ({} of about {})",
+                    format::percent(
+                        (gunzip.job.fraction(gunzip.compressed_len) * 1000.0) as u64,
+                        1000
+                    ),
+                    format::bytes(gunzip.job.written()),
+                    format::bytes(gunzip.estimated_len)
+                )),
+                GunzipState::Done { .. } => {}
+                GunzipState::Failed(err) => parts.push(format!("decompression stopped: {err}")),
+            }
+        }
+        parts.join("  ·  ")
+    }
+
+    /// The rows of the main view: every line of the file.
+    pub fn file_rows(&self) -> Option<FileRows> {
+        let snapshot = self.doc.as_ref()?.snapshot();
+        let (count, longest) = {
+            let index = snapshot.index.read().unwrap();
+            (index.len(), index.longest())
+        };
+        Some(FileRows {
+            snapshot,
+            count,
+            longest,
+        })
+    }
+}
+
+impl Drop for Tab {
+    fn drop(&mut self) {
+        // Close the file before the job deletes it.
+        self.doc = None;
+        if let Some(gunzip) = self.gunzip.take() {
+            let failed = matches!(gunzip.state, GunzipState::Failed(_));
+            let partial = gzip::partial_path(&gunzip.job.output);
+            drop(gunzip); // cancels a running job, which deletes its partial file
+            if failed {
+                // What was decompressed before the failure was kept for viewing. Closing the
+                // view deletes it (docs/architecture.md, section 5.1).
+                let _ = std::fs::remove_file(partial);
+            }
+        }
+    }
+}
+
+/// Every line of a file, as of one snapshot.
+pub struct FileRows {
+    snapshot: Arc<Snapshot>,
+    count: u64,
+    longest: u64,
+}
+
+impl RowSource for FileRows {
+    fn row_count(&self) -> u64 {
+        self.count
+    }
+
+    fn rows(&self, first: u64, count: u64) -> Vec<Row> {
+        let count = count.min(self.count.saturating_sub(first));
+        match self.snapshot.lines(first, count, MAX_LAYOUT_BYTES) {
+            Ok(lines) => lines
+                .into_iter()
+                .map(|line| Row {
+                    line: line.number,
+                    text: line.text,
+                    truncated_from: line.truncated.then_some(line.len),
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn longest_line(&self) -> u64 {
+        self.longest
+    }
+
+    fn row_for_line(&self, line: u64) -> u64 {
+        line.min(self.count.saturating_sub(1))
+    }
+}

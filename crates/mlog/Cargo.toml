@@ -12,3 +12,10 @@ publish.workspace = true
 clap = { version = "4.6.10", features = ["derive"] }
 eframe = "0.38.0"
 mlog-core = { path = "../mlog-core" }
+rfd = { version = "0.18", default-features = false }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38.0", features = ["wgpu", "snapshot", "eframe"] }
+flate2 = "1.1.11"
+mlog-gen = { path = "../mlog-gen" }
+tempfile = "3.27.0"

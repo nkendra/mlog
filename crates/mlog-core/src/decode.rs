@@ -74,6 +74,27 @@ pub fn decode_line(bytes: &[u8], encoding: Encoding) -> Cow<'_, str> {
     }
 }
 
+/// Makes control characters visible for display, one character for one, so character
+/// positions still match the original text. C0 controls become the Unicode "control picture"
+/// symbols (U+2400 to U+241F) and DEL becomes U+2421. Tabs are kept. Borrows when there is
+/// nothing to replace.
+pub fn display_text(text: &str) -> Cow<'_, str> {
+    let needs = |c: char| (c < ' ' && c != '\t') || c == '\u{7f}';
+    if !text.chars().any(needs) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.chars()
+            .map(|c| match c {
+                '\t' => c,
+                '\u{0}'..='\u{1f}' => char::from_u32(0x2400 + c as u32).unwrap_or(c),
+                '\u{7f}' => '\u{2421}',
+                _ => c,
+            })
+            .collect(),
+    )
+}
+
 /// Drops a UTF-8 character cut off at the end of `bytes`, so a line shortened for display
 /// doesn't end in U+FFFD. Complete or non-UTF-8 input is returned unchanged.
 pub fn trim_partial_utf8(bytes: &[u8]) -> &[u8] {
@@ -128,6 +149,20 @@ mod tests {
         );
         assert_eq!(detect(b"\xFF\xFEh\0").encoding, Encoding::Utf16Le);
         assert!(!Encoding::Utf16Be.is_supported());
+    }
+
+    #[test]
+    fn control_characters_become_visible() {
+        assert!(matches!(display_text("plain\ttext"), Cow::Borrowed(_)));
+        assert_eq!(
+            display_text("a\u{0}b\u{1b}[0m\u{7f}"),
+            "a\u{2400}b\u{241b}[0m\u{2421}"
+        );
+        let original = "x\u{7}y";
+        assert_eq!(
+            display_text(original).chars().count(),
+            original.chars().count()
+        );
     }
 
     #[test]

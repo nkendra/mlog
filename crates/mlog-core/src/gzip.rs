@@ -218,6 +218,92 @@ pub fn decompress(
     Ok(Outcome::Complete { bytes: written })
 }
 
+/// What a [`Job`] reports.
+#[derive(Debug)]
+pub enum JobEvent {
+    /// The partial file exists and can be opened.
+    Started { partial: PathBuf },
+    /// Decompression ended. On success the output has its final name.
+    Finished(io::Result<Outcome>),
+}
+
+/// [`decompress`] on a background thread, for the GUI. Poll [`Job::events`] each frame.
+/// Dropping the job cancels it and waits for the thread, which deletes the partial file.
+pub struct Job {
+    pub gz: PathBuf,
+    pub output: PathBuf,
+    pub progress: std::sync::Arc<Progress>,
+    cancel: std::sync::Arc<AtomicBool>,
+    events: std::sync::mpsc::Receiver<JobEvent>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Job {
+    /// Starts decompressing. `wake` is called after each event, to repaint the UI.
+    pub fn start(
+        gz: &Path,
+        output: &Path,
+        wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Self> {
+        let progress = std::sync::Arc::new(Progress::default());
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let (tx, events) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("mlog-gunzip".into())
+            .spawn({
+                let (gz, output) = (gz.to_path_buf(), output.to_path_buf());
+                let (progress, cancel) = (progress.clone(), cancel.clone());
+                move || {
+                    let started = |partial: &Path| {
+                        let _ = tx.send(JobEvent::Started {
+                            partial: partial.to_path_buf(),
+                        });
+                        wake();
+                    };
+                    let result = decompress(&gz, &output, &cancel, &progress, started);
+                    let _ = tx.send(JobEvent::Finished(result));
+                    wake();
+                }
+            })?;
+        Ok(Job {
+            gz: gz.to_path_buf(),
+            output: output.to_path_buf(),
+            progress,
+            cancel,
+            events,
+            thread: Some(thread),
+        })
+    }
+
+    /// Events since the last call.
+    pub fn events(&self) -> Vec<JobEvent> {
+        self.events.try_iter().collect()
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn written(&self) -> u64 {
+        self.progress.written.load(Ordering::Relaxed)
+    }
+
+    /// Share of the compressed input consumed, from 0 to 1.
+    pub fn fraction(&self, compressed_len: u64) -> f64 {
+        let read = self.progress.compressed_read.load(Ordering::Relaxed);
+        (read as f64 / compressed_len.max(1) as f64).min(1.0)
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Counts bytes read from the inner reader, readable from other threads.
 struct CountingReader<R> {
     inner: R,
@@ -421,6 +507,32 @@ mod tests {
         assert!(!inspection.estimate_is_exact);
         let ratio = inspection.estimated_len as f64 / big.len() as f64;
         assert!((0.7..1.3).contains(&ratio), "estimate ratio {ratio}");
+    }
+
+    #[test]
+    fn a_background_job_reports_start_and_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let gz = dir.path().join("app.log.gz");
+        let data = sample(50_000);
+        std::fs::write(&gz, gzip(&data)).unwrap();
+        let output = default_output(&gz);
+        let job = Job::start(&gz, &output, std::sync::Arc::new(|| {})).unwrap();
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !events.iter().any(|e| matches!(e, JobEvent::Finished(_))) {
+            assert!(std::time::Instant::now() < deadline, "job never finished");
+            events.extend(job.events());
+            std::thread::yield_now();
+        }
+        assert!(
+            matches!(&events[0], JobEvent::Started { partial } if *partial == partial_path(&output))
+        );
+        assert!(matches!(
+            events.last(),
+            Some(JobEvent::Finished(Ok(Outcome::Complete { bytes }))) if *bytes == data.len() as u64
+        ));
+        assert_eq!(std::fs::read(&output).unwrap(), data);
+        assert_eq!(job.written(), data.len() as u64);
     }
 
     #[test]

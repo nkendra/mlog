@@ -11,6 +11,7 @@ pub mod gzip;
 pub mod index;
 pub mod platform;
 pub mod source;
+pub mod view;
 
 pub use document::{Document, DocumentOptions, FileEvent, Line, Notifier, Snapshot, Status};
 pub use index::RecordIndex;

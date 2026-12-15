@@ -13,7 +13,7 @@ and the internal packs repo happens alongside the milestone that needs it.
 |---|---|---|---|---|
 | **M0 Foundations** | Done | S | Install Rust. Add eframe and egui; a window opens. CI on macOS. `mlog-gen` (logs, CSV, JSONL, nested XML; fictional; optional gzip). Criterion bench harness. `rg`, `grep` and `wc` baselines. | An empty window runs. `mlog-gen` produces a 5 GB log. Baselines are recorded in `benchmarks.md`. |
 | **M1 Big-file engine** | Done | M | Source: positional reads, block cache, change polling. Sparse `RecordIndex` with the newline scanner, incremental growth, truncation and rotation detection. UTF-8 and Latin-1. gzip v1. CLI `mlog index` and `mlog lines`. Property tests. Benchmarks. | Warm indexing runs at 5 GiB/s or more. Engine memory (index plus caches) for a 10 GB, 100M-line file stays under 100 MB. A random line fetched warm takes under 1 ms. A 2 GB `.gz` is readable while it decompresses. |
-| **M2 Main view** ★ | | M | `LogView` scroller. Line numbers. Horizontal scroll and long-line truncation. Keyboard navigation (arrows, PgUp/PgDn, Home/End, `j`/`k`/`g`/`G` with counts). Selection and copy. Open via dialog, CLI or drag-and-drop. Status bar with indexing progress. Follow mode. | A 10 GB file shows its first screen in under 200 ms and scrolls smoothly. Jump to line is instant. `tail -f` keeps up with a writer. **User review.** |
+| **M2 Main view** ★ | Done; review pending | M | `LogView` scroller. Line numbers. Horizontal scroll and long-line truncation. Keyboard navigation (arrows, PgUp/PgDn, Home/End, `j`/`k`/`g`/`G` with counts). Selection and copy. Open via dialog, CLI or drag-and-drop. Status bar with indexing progress. Follow mode. | A 10 GB file shows its first screen in under 200 ms and scrolls smoothly. Jump to line is instant. `tail -f` keeps up with a writer. **User review.** |
 | **M3 Search and filtered view v1** ★ | | L | `grep-searcher` spike, then the engine. Modes and options. Background, parallel, progressive, cancellable search. Filtered view with click-to-jump. In-line highlighting. Overview bar. Quick Find. Auto-refresh. Inline regex errors. Search history. | A literal search over 10 GB runs at close to `rg` speed. The UI keeps its frame rate. A new search cancels the old one in about 50 ms. **The view review sets the M5 backlog.** |
 | **M4 glogg parity, v0.1** | | L | Highlighters. Marks. Tabs. Recent files with positions. Settings (font, theme, density). Session restore. Encoding picker. macOS release build. | Used daily instead of glogg. Tag `v0.1.0`. |
 | **M5 View iteration** ★ | Ongoing | — | From the M3 feedback. Likely: filter stack, context lines, timestamps (go-to-time, histogram), multiple filtered views. | Agreed per iteration. |
@@ -70,6 +70,21 @@ which will be decided at M6.
 **2026-12-14, gzip v2 deferred.** The user chose to keep gzip v1, a decompressed copy written to
 disk. A 20 GB export decompresses in about 25 s and the top is readable at once. M10 is
 revisited only if disk space becomes a problem.
+
+**2026-12-14, M2 done.** Results are in `benchmarks.md`. All four exit criteria are met on a
+real 56.6 GiB, 897M-line export. Notes:
+
+- The user asked to continue through the milestones in one session (commit each to `main`, no
+  push), so the M2 and M3 reviews happen together at the end.
+- The UI is tested off-screen with `egui_kittest`, which can also save screenshots. No screen
+  recording permission is needed.
+- Keys: arrows, `j`/`k` with counts, PgUp/PgDn (also Space and `b`), Home/End (also Cmd+Up and
+  Cmd+Down), `h`/`l`, `0`/`$`, `Ng` or `NG` to go to line N, `g` alone opens Go to Line
+  (Cmd+L), `G` for the last line, `f` for follow, Cmd+C to copy, Cmd+R to reload.
+- With no current line, the first `j` selects the top line on screen rather than moving past
+  it.
+- A real file's index can exceed the 100 MB engine budget (128 MiB for 897M lines). Delta
+  encoding would halve it; deferred until it matters.
 
 ## Risks
 

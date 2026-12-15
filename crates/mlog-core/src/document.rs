@@ -81,6 +81,8 @@ pub struct Line {
     pub text: String,
     /// The line is longer than the requested maximum, and `text` holds only its start.
     pub truncated: bool,
+    /// Length of the whole line in bytes, without its line ending.
+    pub len: u64,
 }
 
 struct Shared {
@@ -196,6 +198,7 @@ impl Snapshot {
                 number,
                 text: decode::decode_line(bytes, self.encoding.encoding).into_owned(),
                 truncated,
+                len,
             });
         }
         Ok(lines)
@@ -272,7 +275,8 @@ impl Worker {
             status.file_len = len;
             status.indexing = true;
         });
-        let mut last_notify = Instant::now();
+        // The first chunk is reported at once, so the first screen appears quickly.
+        let mut last_notify: Option<Instant> = None;
         let notifier = self.notifier.clone();
         let result = index::extend(
             &snapshot.index,
@@ -280,8 +284,8 @@ impl Worker {
             len,
             &self.shared.cancel,
             |_| {
-                if last_notify.elapsed() >= NOTIFY_EVERY {
-                    last_notify = Instant::now();
+                if last_notify.is_none_or(|at| at.elapsed() >= NOTIFY_EVERY) {
+                    last_notify = Some(Instant::now());
                     notifier();
                 }
             },

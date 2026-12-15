@@ -3,11 +3,10 @@
 A fast log file explorer for very large files: a modern successor to
 [glogg](https://github.com/nickbnf/glogg).
 
-> **Status: pre-alpha.** The big-file engine (milestone M1) works: it indexes multi-GB files at
-> about 6 GiB/s and follows growth, truncation and rotation. It is usable from the command line.
-> The GUI is still an empty window; the file viewer arrives in M2. See
-> [docs/plan.md](docs/plan.md) for progress and [docs/benchmarks.md](docs/benchmarks.md) for
-> numbers.
+> **Status: pre-alpha.** The big-file engine (M1) and the main view (M2) work: mlog opens
+> multi-GB files at once, indexes them at disk or page-cache speed, scrolls and jumps anywhere
+> instantly, and follows growing files. Search arrives in M3. See [docs/plan.md](docs/plan.md)
+> for progress and [docs/benchmarks.md](docs/benchmarks.md) for numbers.
 
 ## Why
 
@@ -51,6 +50,20 @@ cargo build --release
 cargo run -p mlog
 cargo test --workspace
 ```
+
+Open files with `mlog FILE...`, File > Open (Cmd+O), or by dropping them on the window.
+Keys in the view:
+
+| Keys | Action |
+|---|---|
+| Up/Down, `j`/`k` (with a count, as in `25j`) | Move the current line |
+| PgUp/PgDn, Space/`b` | Scroll a page |
+| Home/End, Cmd+Up/Cmd+Down | First or last line |
+| Left/Right, `h`/`l`, `0`/`$` | Scroll sideways |
+| `Ng` or `NG` | Go to line N; `g` alone or Cmd+L opens Go to Line; `G` goes to the end |
+| `f` | Follow the end of a growing file |
+| Cmd+C | Copy the selection, or the current line |
+| Cmd+R, Cmd+W | Reload, close |
 
 Command-line use (more subcommands will follow):
 
