@@ -94,10 +94,20 @@ mlog objects export.xml --at 123456       # the path of the object at a byte off
 mlog check export.xml         # XML errors, duplicate paths, broken references, pack checks
 mlog packs list               # pack folders, the packs found, and problems
 mlog packs check DIR [FILE...]   # check a pack, and which files it detects
+mlog table data.csv 1000 20   # a CSV or TSV as a table: dialect, row count, rows 1000 to 1019
 mlog plugins list             # the packs' plugins and tools, and whether each is trusted
 mlog plugins run FILE ANALYZER   # run a pack's analyzer; findings go to the findings panel
 mlog plugins test DIR [FILE...]  # for pack authors: every analyzer on sample files
 ```
+
+## Tables
+
+CSV and TSV files open as tables: a pinned header, columns you can resize (drag a header edge),
+hide, move and fit (right-click a header, or the Columns menu), and Row Details with every field
+of the current row. mlog guesses the delimiter, quoting and header row, and the toolbar changes
+them; View > Table View shows any file as a table. Quoted fields may hold delimiters and
+newlines. Search, marks and Go to Line work as in the text view, and Text View goes back to the
+same line.
 
 ## Claude
 

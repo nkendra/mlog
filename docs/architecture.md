@@ -324,14 +324,30 @@ through a `Notifier` callback (`Box<dyn Fn() + Send + Sync>`), which the GUI wir
 
 ## 7. Tables: CSV and TSV (M9)
 
-- **Detection.** File extension plus content sniffing (delimiter, quote character, header row).
-  Any file can be switched into table mode.
-- **Indexing.** A `csv-core` record index, built sequentially. After indexing, filters run in
-  parallel over checkpoint ranges.
-- **Table view:**
-  - a pinned header row;
-  - column widths sampled from the first ~1,000 rows, resizable, hideable and reorderable;
-  - truncated cells, with a row detail pane showing `column: value`.
+- **Detection** (`mlog_core::table::sniff`). A `.csv` or `.tsv` name whose first records split
+  into more than one field opens as a table. The delimiter (comma, tab, semicolon or pipe) is
+  the one that gives the most records the same number of fields. A first row of distinct
+  names that aren't numbers, and that differs from the rows below, is a header. The toolbar
+  overrides all three (delimiter, header row, quotes), and View > Table View switches any file.
+- **Records** (`table::scan`, `Records`). A record is a line unless a quoted field holds a
+  newline, so the line index does most of the work. A parallel scan (16 MiB parts, each
+  rescanned if it turns out to begin inside a quoted field) lists the lines that continue a
+  record. Record N's first line is then N plus the continuation lines before it: a short
+  binary search. A quote opens a field only at the field's start. A field longer than 10,000
+  lines is taken to start at a stray quote, which becomes text. The scan runs at about
+  11 GB/s from the page cache (0.18 s for 2 GiB), and costs 8 bytes per continuation line.
+- **Table view** (`table_view`, over a `TableSource`):
+  - only the rows on screen are read and painted, on the text view's `Viewport`, so tables of
+    any length scroll alike;
+  - a pinned header row; column widths from the 90th percentile of the first 1,000 rows;
+    drag a header edge to resize; the header's context menu hides, moves and fits a column,
+    and the toolbar's Columns menu shows and hides them;
+  - cells cut with "…" (newlines inside shown as ¶), numbers right-aligned, a row-number
+    gutter with marks;
+  - a row detail pane (Row Details, Enter or double-click) with every field, wrapped;
+  - the text view's cursor line is the shared position: the table follows it when searches,
+    marks, findings or Go to Line move it, and sets it when the user moves, so marks, the
+    filtered view and Text View agree with the table.
 - **Filters.** A regex over the whole row, or column predicates (`=`, `!=`, contains, regex,
   numeric `<` and `>`), combined with AND or OR.
 - **Sorting.** The filtered set is sorted in memory up to a limit (10M rows to start), with a

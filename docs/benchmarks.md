@@ -316,6 +316,18 @@ extracting every attribute of each object and looking up each row's line number 
 Extracting only the attributes asked for, and counting lines on from the previous row, halved
 it. The target was 100,000 rows in under a second.
 
+## M9 tables (2026-12-15)
+
+`mlog table FILE` (release build), file in the page cache.
+
+| File | Rows | Lines | Lines indexed | Records found |
+|---|---|---|---|---|
+| 2 GiB generated CSV, 12 columns, 1% of rows with a quoted field | 21.5M | 21.5M | 0.27 s | 0.18 s |
+| 200 MiB generated TSV | 2.1M | 2.1M | 0.03 s | 0.02 s |
+
+Records agree with Python's `csv` module (21,470,722 rows) and with the generator's ids at
+every sampled row.
+
 ## Reproducing
 
 ```sh

@@ -12,6 +12,7 @@ use mlog_core::marks::{Filtered, Marks};
 use mlog_core::pack::{self, Packs};
 use mlog_core::settings::FileState;
 
+use crate::csv_ui::CsvTable;
 use crate::findings_ui::FindingsView;
 use crate::format;
 use crate::log_view::{LogViewState, MAX_LAYOUT_BYTES, Row, RowSource};
@@ -36,6 +37,10 @@ pub struct Tab {
     pub objects: Option<ObjectsState>,
     /// Findings from Claude about this file.
     pub findings: FindingsView,
+    /// The file shown as a table (CSV, TSV), in place of the text view.
+    pub table: Option<CsvTable>,
+    /// Whether the file's name and start were looked at for a table.
+    table_checked: bool,
     /// The snapshot generation the views were set up for. A reload starts a new one.
     generation: u64,
     pub gunzip: Option<Gunzip>,
@@ -106,6 +111,8 @@ impl Tab {
             encoding: None,
             objects: None,
             findings: FindingsView::default(),
+            table: None,
+            table_checked: false,
             generation: 0,
             gunzip,
             message: None,
@@ -140,6 +147,7 @@ impl Tab {
             return;
         };
         let snapshot = doc.snapshot();
+        let indexing = doc.status().indexing;
         if snapshot.generation != self.generation {
             // The file was truncated or replaced: positions and marks were about the old
             // content.
@@ -152,6 +160,13 @@ impl Tab {
             }
             // The object index was for the old content; detect and index again.
             self.objects = None;
+            if let Some(t) = &mut self.table {
+                t.view.cursor = None;
+                t.synced_line = None;
+            }
+        }
+        if let Some(t) = &mut self.table {
+            t.update(&snapshot, indexing, &self.notifier);
         }
         if let Some(objects) = &mut self.objects
             && let Some(doc) = &self.doc
@@ -197,8 +212,48 @@ impl Tab {
             })
             .unwrap_or(0);
         sample.truncate(n);
+        if !self.table_checked {
+            self.table_checked = true;
+            if let Some(dialect) = mlog_core::table::opens_as_table(&self.path, &sample) {
+                self.table = Some(CsvTable::new(dialect));
+            }
+        }
         let pack = packs.for_file(&self.path, &sample).cloned().map(Arc::new);
         self.objects = Some(ObjectsState::new(pack, &sample, cache_dir.to_path_buf()));
+    }
+
+    /// Shows the file as a table, guessing how it is delimited, at the current line.
+    pub fn show_as_table(&mut self) {
+        if self.table.is_some() {
+            return;
+        }
+        let Some(doc) = &self.doc else { return };
+        let mut sample = vec![0u8; 64 * 1024];
+        let n = doc
+            .snapshot()
+            .source
+            .read_uncached(0, &mut sample)
+            .unwrap_or(0);
+        sample.truncate(n);
+        let hint = mlog_core::table::delimiter_for_name(&self.path);
+        let mut table = CsvTable::new(mlog_core::table::sniff(&sample, hint));
+        // Follow the text view's cursor, or its first line on screen.
+        if self.main.cursor.is_none() {
+            self.main.cursor = Some(self.main.viewport.first_row());
+        }
+        table.synced_line = None;
+        self.table = Some(table);
+        self.table_checked = true;
+    }
+
+    /// Back to lines of text, at the table's current row.
+    pub fn show_as_text(&mut self) {
+        if self.table.take().is_some()
+            && let Some(line) = self.main.cursor
+        {
+            self.main.jump_to_row(line);
+            self.main.want_focus = true;
+        }
     }
 
     /// Marks lines Claude asked to mark.
@@ -474,7 +529,14 @@ impl Tab {
                 let index = snapshot.index.read().unwrap();
                 (index.len(), index.scanned_to())
             };
-            parts.push(format!("{} lines", format::count(lines)));
+            match self.table.as_ref().filter(|t| t.records().is_some()) {
+                Some(t) => parts.push(format!(
+                    "{} rows, {} lines",
+                    format::count(t.row_count()),
+                    format::count(lines)
+                )),
+                None => parts.push(format!("{} lines", format::count(lines))),
+            }
             parts.push(format::bytes(status.file_len));
             parts.push(snapshot.encoding().name().to_string());
             if !snapshot.encoding().is_supported() {

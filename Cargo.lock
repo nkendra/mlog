@@ -2479,6 +2479,7 @@ name = "mlog-core"
 version = "0.0.1"
 dependencies = [
  "criterion",
+ "csv",
  "flate2",
  "libc",
  "memchr",

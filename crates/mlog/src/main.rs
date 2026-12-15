@@ -9,6 +9,7 @@ mod app;
 mod checks_ui;
 mod cli;
 mod config;
+mod csv_ui;
 mod findings_ui;
 mod format;
 mod log_view;
@@ -17,6 +18,7 @@ mod plugins_ui;
 mod search_ui;
 mod settings_ui;
 mod tab;
+mod table_view;
 #[cfg(test)]
 mod ui_tests;
 

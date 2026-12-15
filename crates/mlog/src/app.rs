@@ -17,6 +17,7 @@ use mlog_core::settings::{AppState, Settings};
 
 use crate::checks_ui::{self, ChecksAction};
 use crate::config::Store;
+use crate::csv_ui;
 use crate::findings_ui::{self, FindingsAction};
 use crate::format;
 use crate::log_view::{self, Decor, Highlight, RowSource, ViewStyle};
@@ -25,6 +26,7 @@ use crate::plugins_ui::{self, PluginsAction, PluginsView, Request};
 use crate::search_ui;
 use crate::settings_ui::{self, Applied};
 use crate::tab::Tab;
+use crate::table_view;
 
 const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
 const CLOSE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::W);
@@ -580,6 +582,22 @@ impl MlogApp {
                 .and_then(|t| t.objects.as_mut())
         {
             o.index_generic();
+        }
+        let is_table = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.table.is_some());
+        if ui
+            .add_enabled(has_tab, egui::Button::selectable(is_table, "Table View"))
+            .on_hover_text("Show a delimited file (CSV, TSV) as a table")
+            .clicked()
+            && let Some(tab) = self.tabs.get_mut(self.active)
+        {
+            if is_table {
+                tab.show_as_text();
+            } else {
+                tab.show_as_table();
+            }
         }
         ui.separator();
         let findings = self
@@ -1202,6 +1220,20 @@ impl MlogApp {
                 }
             });
 
+        if let Some(table) = tab.table.as_ref().filter(|t| t.detail)
+            && let Some(doc) = &tab.doc
+        {
+            let snapshot = doc.snapshot();
+            egui::Panel::right("csv-detail")
+                .resizable(true)
+                .default_size(360.0)
+                .min_size(220.0)
+                .show(ui, |ui| {
+                    ui.add_space(4.0);
+                    csv_ui::detail(ui, table, &snapshot);
+                });
+        }
+
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -1251,6 +1283,10 @@ impl MlogApp {
                         Some(BarAction::OpenFind) => requests.find_objects = true,
                         None => {}
                     }
+                }
+                if tab.table.is_some() {
+                    table_area(ui, tab, full, active, style);
+                    return;
                 }
                 let quick_height = if tab.quick.open { 30.0 } else { 0.0 };
                 let (top, quick_rect) = full.split_top_bottom_at_y(full.bottom() - quick_height);
@@ -1560,4 +1596,84 @@ fn object_at(tab: &Tab, snapshot: &mlog_core::document::Snapshot, line: u64) -> 
     let offset = start + (text.len() - text.trim_start().len()) as u64;
     let object = index.at_offset(offset).ok().flatten()?;
     index.path(object.index).ok()
+}
+
+/// Height of the bar above a table.
+const TABLE_BAR: f32 = 28.0;
+
+/// The main area in table mode: the toolbar and the table, which follows the text view's
+/// cursor (moved by searches, marks and findings) and moves it.
+fn table_area(ui: &mut Ui, tab: &mut Tab, full: egui::Rect, active: usize, style: &ViewStyle) {
+    let Some(doc) = &tab.doc else { return };
+    let snapshot = doc.snapshot();
+    let marks = tab.marks.clone();
+    let Some(table) = tab.table.as_mut() else {
+        return;
+    };
+    if tab.main.cursor != table.synced_line && table.records().is_some() {
+        if let Some(line) = tab.main.cursor
+            && let Some(row) = table.row_of_line(line)
+        {
+            table.view.jump_to_row(row);
+        }
+        table.synced_line = tab.main.cursor;
+    }
+    let (bar, rest) = full.split_top_bottom_at_y(full.top() + TABLE_BAR);
+    ui.painter().rect_filled(bar, 0.0, ui.visuals().panel_fill);
+    let action = ui
+        .scope_builder(
+            egui::UiBuilder::new().max_rect(bar.shrink2(Vec2::new(6.0, 2.0))),
+            |ui| csv_ui::toolbar(ui, table),
+        )
+        .inner;
+    let failed = table.error.is_some();
+    let response = match table.parts(&snapshot) {
+        (Some(source), view) => {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rest), |ui| {
+                table_view::show(
+                    ui,
+                    Id::unique(("table", active)),
+                    view,
+                    &source,
+                    style,
+                    &|line| marks.contains(line),
+                )
+            })
+            .inner
+        }
+        (None, _) => {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rest), |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.label(if failed {
+                        "Can't show the table"
+                    } else {
+                        "Finding records…"
+                    })
+                });
+            });
+            table_view::TableResponse::default()
+        }
+    };
+    if let Some(row) = response.cursor_moved
+        && let Some(line) = table.line_of_row(row)
+    {
+        tab.main.cursor = Some(line);
+        tab.main.viewport.center_on(line);
+        table.synced_line = Some(line);
+    }
+    if response.activated {
+        table.detail = !table.detail;
+    }
+    if let Some(text) = response.copy {
+        ui.ctx().copy_text(text);
+    }
+    if let Some(line) = response.toggle_mark {
+        tab.toggle_mark(line);
+    }
+    if let Some(forward) = response.goto_mark {
+        tab.goto_mark(forward);
+    }
+    if matches!(action, Some(csv_ui::ToolbarAction::ShowText)) {
+        tab.show_as_text();
+    }
 }

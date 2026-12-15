@@ -60,6 +60,7 @@ cargo run --release -p mlog -- gunzip FILE.gz       # decompress next to the .gz
 cargo run --release -p mlog -- search FILE PATTERN  # matching lines; --count, -i, -v, -F, -W
 cargo run --release -p mlog -- objects FILE --find 'Class=*'   # XML object index; --at, --pack DIR
 cargo run --release -p mlog -- check FILE           # object checks; --pack DIR, --examples N
+cargo run --release -p mlog -- table FILE 1 20      # CSV/TSV: dialect, rows; -d DELIM, --no-header
 cargo run --release -p mlog -- packs list           # pack folders and packs; `packs check DIR`
 cargo run --release -p mlog -- plugins test DIR FILE  # run a pack's analyzers; list|trust|run
 cargo run --release -p mlog -- setup claude         # explain the MCP setup; --apply does it

@@ -20,7 +20,7 @@ and the internal packs repo happens alongside the milestone that needs it.
 | **M6 XML objects and 3GPP pack** ★ | Core done; review pending | L | Generic XML object index driven by pack rules, saved to the cache. Breadcrumb. Path search, plus class and attribute queries. Object tree. References. Detail pane. Pack discovery v1 (`[packs] paths`, `MLOG_PACK_PATH`, schema v1, `extends`, Packs settings page, `mlog packs list`, `check`, `add`, `update` and `init`, `docs/packs.md`). Create `nkendra/mlog-3gpp` with the bulk CM pack and fictional test files. | On a 20 GB bulk CM export, finding an object by DN pattern and jumping to it takes seconds. The breadcrumb shows the DN at the cursor. References are clickable. **User tests with real files.** |
 | **M7 Claude via MCP** ★ | Done; review pending | M | Query layer, including object tools and check results. Error templates. JSONL and object-class profiles. Redaction. Findings store and audit log. `mlog mcp` and the GUI endpoint. Findings panel. Public Claude Code plugin and generic skills. `mlog setup claude`. Off by default; `team.toml`. | Set up in three steps or fewer. Triage and "review these cells for inconsistent settings" both produce findings in mlog. **User reviews usefulness.** |
 | **M8 Plugins and checks** | Done, pending review | M | Pack rules v2 (parent classes, values and ranges, required attributes, reference consistency). Plugin protocol and host API. Python helper library. Plugin capabilities in the UI and through MCP. `[[tools]]` and `[[decoders]]`. Trust prompts. `mlog plugins test`. `mlog-plugin-authoring` skill. Example plugin. | Claude Code writes a working plugin from a short description, and teammates get it with `git pull`. A Python plugin meets the speed targets. |
-| **M9 Records and tables** ★ | | L | CSV and flat XML record scanners. CSV/TSV table view with filters, sorting and a row detail pane. Object table view. | A multi-GB CSV filters by column. Every cell in a 20 GB export appears in one sortable table. **User tests with real data.** |
+| **M9 Records and tables** ★ | In progress | L | CSV and flat XML record scanners. CSV/TSV table view with filters, sorting and a row detail pane. Object table view. | A multi-GB CSV filters by column. Every cell in a 20 GB export appears in one sortable table. **User tests with real data.** |
 | **M10 gzip v2 (optional)** | Deferred | M | Only if v1's disk use or open time hurts. Checkpoint index, random access, parallel search. | A 20 GB `.gz` opens without a full copy. A random line appears in under 50 ms. |
 | **M11 Decision: in-app assistant** | | M–L | If approved: Messages API client, agent loop, Ask panel, "Triage errors" button, cost display and caps, keychain auth. | Agreed at the gate. |
 | **M12 Find and replace** | | M | Transform engine. Replace dialog with preview. Redaction presets. Column-scoped replace. | Replacing across 10 GB writes a correct new file, checked against `sed`. |
@@ -240,6 +240,15 @@ vendor pack should override by id. The index format went to 2, so indexes are re
 - **Not done:** `[[decoders]]`, search providers, actions and derived columns (with M9), and the
   exit criterion "Claude Code writes a working plugin from a short description", which needs
   the user's review.
+
+**2026-12-15, M9 part 1: CSV and TSV tables.** `mlog_core::table` sniffs the dialect, finds
+records with a parallel scan for quoted newlines on top of the line index, and splits fields.
+The table view (pinned header, resizable, hideable and reorderable columns, row details)
+replaces the text view for `.csv` and `.tsv` files, or any file through View > Table View.
+`mlog table FILE` prints the dialect, counts and rows. On a generated 2 GiB CSV (21.5M rows,
+some fields over several lines), records take 0.18 s once the lines are indexed. Row ids match
+the row numbers at every sampled point, and Python's `csv` module counts the same rows. **Left
+for M9:** filters (a regex over the row, column predicates), sorting, and XML object tables.
 
 ## Risks
 

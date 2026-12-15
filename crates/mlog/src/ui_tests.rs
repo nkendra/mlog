@@ -1308,3 +1308,105 @@ fn plugins_run_from_the_menu() {
     harness.run_steps(2);
     screenshot(&mut harness, "plugin-tool");
 }
+
+fn sample_csv(dir: &Path, name: &str, bytes: u64) -> PathBuf {
+    let path = dir.join(name);
+    let mut out = std::fs::File::create(&path).unwrap();
+    let mut rng = mlog_gen::rng::Rng::new(5);
+    let opts = mlog_gen::csv::CsvOptions {
+        quote_rate: 0.1,
+        ..Default::default()
+    };
+    mlog_gen::csv::generate(&mut out, &opts, bytes, &mut rng).unwrap();
+    path
+}
+
+/// A CSV opens as a table: rows span quoted newlines, the cursor follows searches and moves
+/// the text view's cursor, columns hide, and the detail pane shows a row's fields.
+#[test]
+fn csv_files_open_as_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = sample_csv(dir.path(), "readings.csv", 300_000);
+    let text = std::fs::read_to_string(&csv).unwrap();
+    let mut harness = harness(vec![csv.clone()]);
+    settle(&mut harness);
+    step_until(&mut harness, "the records", |app| {
+        app.tabs()[0]
+            .table
+            .as_ref()
+            .is_some_and(|t| t.records().is_some() && !t.names.is_empty())
+    });
+    let table = harness.state().tabs()[0].table.as_ref().unwrap();
+    assert!(table.dialect.header);
+    assert_eq!(table.names[0], "id");
+    let records = table.records().unwrap().clone();
+    assert!(records.multiline(), "the sample has quoted newlines");
+    // mlog-gen numbers rows from 1, so the last id is the row count.
+    let rows = table.row_count();
+    let last_line = table.line_of_row(rows - 1).unwrap();
+    let last_id: u64 = text
+        .lines()
+        .nth(last_line as usize)
+        .unwrap()
+        .split(',')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(last_id, rows);
+    harness.run_steps(2);
+    screenshot(&mut harness, "table");
+
+    // End goes to the last row, and the text view's cursor follows.
+    press(&mut harness, Key::End);
+    harness.run_steps(2);
+    let tab = &harness.state().tabs()[0];
+    assert_eq!(tab.table.as_ref().unwrap().view.cursor, Some(rows - 1));
+    assert_eq!(tab.main.cursor, Some(last_line));
+
+    // A search result moves the table.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    harness.run_steps(2);
+    type_text(&mut harness, "DOWN");
+    press(&mut harness, Key::Enter);
+    settle_search(&mut harness);
+    harness.state_mut().tabs_mut()[0].filtered.want_focus = true;
+    harness.run_steps(2);
+    type_text(&mut harness, "5j");
+    harness.run_steps(3);
+    let tab = &harness.state().tabs()[0];
+    let line = tab.main.cursor.unwrap();
+    let table = tab.table.as_ref().unwrap();
+    assert_eq!(table.view.cursor, table.row_of_line(line));
+    assert!(text.lines().nth(line as usize).unwrap().contains("DOWN"));
+
+    // Hide a column from the Columns menu.
+    harness.get_by_label("Columns").click();
+    harness.run_steps(2);
+    harness.get_by_label("region").click();
+    harness.run_steps(2);
+    let table = harness.state().tabs()[0].table.as_ref().unwrap();
+    assert_eq!(table.view.hidden_columns(), 1);
+    press(&mut harness, Key::Escape);
+    harness.run_steps(2);
+
+    // Row details.
+    harness.get_by_label("Row Details").click();
+    harness.run_steps(3);
+    let cursor_row = harness.state().tabs()[0]
+        .table
+        .as_ref()
+        .unwrap()
+        .view
+        .cursor
+        .unwrap();
+    harness.get_by_label(&format!("Row {}", format::count(cursor_row + 1)));
+    screenshot(&mut harness, "table-detail");
+
+    // Back to text, at the same line.
+    harness.get_by_label("Text View").click();
+    harness.run_steps(3);
+    let tab = &harness.state().tabs()[0];
+    assert!(tab.table.is_none());
+    assert_eq!(tab.main.cursor, Some(line));
+}

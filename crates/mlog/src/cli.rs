@@ -103,6 +103,24 @@ pub enum Command {
         #[command(subcommand)]
         command: PluginsCommand,
     },
+    /// A CSV or TSV file as a table: its dialect, record count, and some rows.
+    Table {
+        file: PathBuf,
+        /// The first row to print, from 1 (not counting the header).
+        #[arg(default_value_t = 1)]
+        first: u64,
+        #[arg(default_value_t = 10)]
+        count: u64,
+        /// The delimiter: a character, or tab, comma, semicolon or pipe. Guessed if not given.
+        #[arg(long, short)]
+        delimiter: Option<String>,
+        /// The first record is data, not column names.
+        #[arg(long, conflicts_with = "header")]
+        no_header: bool,
+        /// The first record names the columns.
+        #[arg(long)]
+        header: bool,
+    },
     /// Packs: list the ones mlog finds, or check one.
     Packs {
         #[command(subcommand)]
@@ -201,6 +219,14 @@ pub fn run(command: Command) -> ExitCode {
             max_bytes,
         } => print_lines(&file, first, count, max_bytes),
         Command::Gunzip { file, out, force } => gunzip(&file, out, force),
+        Command::Table {
+            file,
+            first,
+            count,
+            delimiter,
+            no_header,
+            header,
+        } => table_cmd(&file, first, count, delimiter.as_deref(), no_header, header),
         Command::Search {
             file,
             pattern,
@@ -1196,6 +1222,136 @@ fn print_outcome(
     }
     if added.len() > 10 {
         writeln!(out, "    and {} more", added.len() - 10)?;
+    }
+    Ok(())
+}
+
+/// Parses a delimiter given by name or as one character.
+fn parse_delimiter(text: &str) -> io::Result<u8> {
+    Ok(match text.to_ascii_lowercase().as_str() {
+        "tab" | "\\t" | "\t" => b'\t',
+        "comma" => b',',
+        "semicolon" => b';',
+        "pipe" => b'|',
+        "space" => b' ',
+        _ if text.len() == 1 && text.is_ascii() => text.as_bytes()[0],
+        _ => {
+            return Err(io::Error::other(format!(
+                "a delimiter is one character, or tab, comma, semicolon, pipe or space: {text:?}"
+            )));
+        }
+    })
+}
+
+fn table_cmd(
+    path: &Path,
+    first: u64,
+    count: u64,
+    delimiter: Option<&str>,
+    no_header: bool,
+    header: bool,
+) -> io::Result<()> {
+    use mlog_core::document::{Document, DocumentOptions};
+    use mlog_core::table;
+    if first == 0 {
+        return Err(io::Error::other("rows count from 1"));
+    }
+    let source = open_plain(path)?;
+    let mut sample = vec![0u8; 64 * 1024];
+    let n = source.read_uncached(0, &mut sample)?;
+    sample.truncate(n);
+    let started = Instant::now();
+    let doc = Document::open(path, DocumentOptions::default(), std::sync::Arc::new(|| {}))?;
+    let hint = delimiter
+        .map(parse_delimiter)
+        .transpose()?
+        .or_else(|| table::delimiter_for_name(path));
+    let mut dialect = table::sniff(&sample, hint);
+    if let Some(d) = delimiter {
+        dialect.delimiter = parse_delimiter(d)?;
+    }
+    if no_header || header {
+        dialect.header = header;
+    }
+    while doc.status().indexing {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let lines_seconds = started.elapsed().as_secs_f64();
+    let snapshot = doc.snapshot();
+    let len = snapshot.index.read().unwrap().scanned_to();
+    let scan_started = Instant::now();
+    let records = table::scan(
+        &snapshot.source,
+        len,
+        &dialect,
+        &table::ScanProgress::default(),
+        &AtomicBool::new(false),
+    )?;
+    let scan_seconds = scan_started.elapsed().as_secs_f64();
+    let mut out = io::stdout().lock();
+    let skip = u64::from(dialect.header);
+    let rows = records.len().saturating_sub(skip);
+    writeln!(
+        out,
+        "dialect:  {}, quote {}, {}",
+        dialect.delimiter_name().to_lowercase(),
+        dialect
+            .quote
+            .map_or("none".to_string(), |q| format!("{:?}", char::from(q))),
+        if dialect.header {
+            "header row"
+        } else {
+            "no header row"
+        }
+    )?;
+    writeln!(
+        out,
+        "rows:     {} ({} lines; {}), lines indexed in {:.2} s, records in {:.2} s{}",
+        format::count(rows),
+        format::count(records.lines()),
+        if records.multiline() {
+            "some fields span lines"
+        } else {
+            "one line each"
+        },
+        lines_seconds,
+        scan_seconds,
+        if records.stray_quotes > 0 {
+            format!(", {} stray quotes taken as text", records.stray_quotes)
+        } else {
+            String::new()
+        }
+    )?;
+    let cell = |s: &str| {
+        let one: String = s.replace('\n', "⏎");
+        if one.chars().count() > 30 {
+            format!("{}…", one.chars().take(29).collect::<String>())
+        } else {
+            one
+        }
+    };
+    if dialect.header {
+        let names = table::read_rows(&snapshot, &records, &dialect, 0, 1, 64 * 1024)?;
+        if let Some(h) = names.first() {
+            let names: Vec<String> = h.fields.iter().map(|f| cell(f)).collect();
+            writeln!(out, "columns:  {}", names.join(" | "))?;
+        }
+    }
+    for row in table::read_rows(
+        &snapshot,
+        &records,
+        &dialect,
+        first - 1 + skip,
+        count,
+        64 * 1024,
+    )? {
+        let fields: Vec<String> = row.fields.iter().map(|f| cell(f)).collect();
+        writeln!(
+            out,
+            "{:>8}  {}",
+            format::count(row.record + 1 - skip),
+            fields.join(" | ")
+        )?;
     }
     Ok(())
 }

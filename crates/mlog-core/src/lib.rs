@@ -24,6 +24,7 @@ pub mod redact;
 pub mod search;
 pub mod settings;
 pub mod source;
+pub mod table;
 pub mod view;
 
 pub use document::{Document, DocumentOptions, FileEvent, Line, Notifier, Snapshot, Status};
