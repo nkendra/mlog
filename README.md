@@ -8,7 +8,8 @@ A fast log file explorer for very large files: a modern successor to
 > searches them in parallel with results shown as they arrive. Highlighters, marks, recent
 > files with their positions, session restore, settings and an encoding picker are in (M4).
 > Huge XML files get an object index: the path of the object at the cursor, references you
-> can follow, and finding objects by path pattern, with rules from packs (M6). See
+> can follow, and finding objects by path pattern, with rules from packs (M6). Claude Code can
+> query files through `mlog mcp`, and its findings show in mlog (M7). See
 > [docs/plan.md](docs/plan.md) for progress and [docs/benchmarks.md](docs/benchmarks.md) for
 > numbers.
 
@@ -77,7 +78,7 @@ Settings and remembered state live in `~/Library/Application Support/mlog` on ma
 | `m`, or click left of a line number | Mark or unmark the line; marked lines join the filtered view |
 | `]`/`[` | Next and previous mark |
 | Cmd+Shift+F | Find Objects by path pattern, in an XML file with an object index |
-| Cmd+, | Settings: font, size, theme, density, packs |
+| Cmd+, | Settings: font, size, theme, density, packs, Claude |
 | Cmd+C | Copy the selection, or the current line |
 | Cmd+R, Cmd+W | Reload, close |
 
@@ -92,6 +93,27 @@ mlog objects export.xml --find 'Cell=*'   # index XML objects (cached), find the
 mlog objects export.xml --at 123456       # the path of the object at a byte offset
 mlog packs list               # pack folders, the packs found, and problems
 mlog packs check DIR [FILE...]   # check a pack, and which files it detects
+```
+
+## Claude
+
+mlog can answer Claude Code's questions about a file through MCP tools: search, count, read
+lines, summarise errors, and look up and profile XML objects. Claude never gets a whole file:
+each answer is at most about 20 KB, IP and email addresses, MAC addresses and tokens are
+replaced by pseudonyms, and every call is logged. What Claude finds appears in mlog's findings
+panel. It's off until you turn it on:
+
+```sh
+mlog setup claude             # what Claude would see, and what --apply does
+mlog setup claude --apply     # turn it on and register `mlog mcp` with Claude Code
+```
+
+Then ask Claude Code, for example, "Use mlog to find out why app.log's requests started
+failing". For skills that guide it (triage, reviewing XML objects, writing packs), install
+the `mlog` plugin from this repo, in Claude Code:
+
+```
+/plugin install mlog --marketplace nkendra/mlog
 ```
 
 ## XML objects and packs
@@ -125,7 +147,9 @@ The same `--seed` always produces the same file. `testdata/generated/` is git-ig
 ## Layout
 
 ```
-crates/mlog-core/   engine: file access, record index, search, marks, XML objects, packs
+crates/mlog-core/   engine: file access, record index, search, marks, XML objects, packs, queries
+crates/mlog-ai/     MCP server for Claude Code (the only crate using tokio)
+claude-plugin/      Claude Code plugin with skills (marketplace in .claude-plugin/)
 crates/mlog/        egui application
 crates/mlog-gen/    fictional test-data generator
 docs/               feature spec, architecture, packs, plan, benchmarks

@@ -16,6 +16,7 @@ use mlog_core::pack::Packs;
 use mlog_core::settings::{AppState, Settings};
 
 use crate::config::Store;
+use crate::findings_ui::{self, FindingsAction};
 use crate::format;
 use crate::log_view::{self, Decor, Highlight, RowSource, ViewStyle};
 use crate::objects_ui::{self, BarAction};
@@ -64,6 +65,8 @@ pub struct MlogApp {
     /// Packs found on the pack paths.
     packs: Packs,
     objects_cache: PathBuf,
+    findings: mlog_core::findings::Store,
+    findings_open: bool,
 }
 
 /// At most one dialog is open at a time.
@@ -88,6 +91,7 @@ impl MlogApp {
         let state = store.load_state();
         let packs = store.discover_packs(&settings);
         let objects_cache = store.objects_cache();
+        let findings = store.findings();
         let mut app = MlogApp {
             tabs: Vec::new(),
             active: 0,
@@ -108,6 +112,8 @@ impl MlogApp {
             highlighters_open: false,
             packs,
             objects_cache,
+            findings,
+            findings_open: false,
         };
         if let Some(problem) = settings_ui::apply(ctx, &app.settings, &mut app.applied) {
             app.error(problem);
@@ -495,6 +501,20 @@ impl MlogApp {
             o.index_generic();
         }
         ui.separator();
+        let findings = self
+            .tabs
+            .get(self.active)
+            .map_or(0, |t| t.findings.list.len());
+        if ui
+            .add_enabled(
+                has_tab,
+                egui::Button::selectable(self.findings_open, format!("Findings ({findings})")),
+            )
+            .on_hover_text("What Claude found in this file")
+            .clicked()
+        {
+            self.findings_open = !self.findings_open;
+        }
         if ui.button("Highlighters…").clicked() {
             self.highlighters_open = true;
         }
@@ -989,6 +1009,8 @@ impl MlogApp {
             state,
             highlighters,
             settings,
+            findings,
+            findings_open,
             ..
         } = self;
         let active = *active;
@@ -1001,6 +1023,34 @@ impl MlogApp {
             .as_mut()
             .and_then(|o| o.highlighters(&settings.highlighters));
         let decor = decor_for(tab, pack_highlighters.as_ref().unwrap_or(highlighters));
+
+        if *findings_open {
+            egui::Panel::right("findings")
+                .resizable(true)
+                .default_size(320.0)
+                .min_size(200.0)
+                .show(ui, |ui| {
+                    ui.add_space(4.0);
+                    match findings_ui::panel(ui, &mut tab.findings) {
+                        Some(FindingsAction::GotoLine(line)) => {
+                            tab.main.jump_to_row(line);
+                            tab.main.want_focus = true;
+                        }
+                        Some(FindingsAction::GotoObject(path)) => tab.goto_object(&path),
+                        Some(FindingsAction::Clear) => {
+                            let file = std::fs::canonicalize(&tab.path)
+                                .unwrap_or_else(|_| tab.path.clone());
+                            match findings.clear(&file) {
+                                Ok(()) => tab.findings.reset(),
+                                Err(err) => {
+                                    tab.set_message(format!("Can't clear the findings: {err}"))
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                });
+        }
 
         egui::Panel::bottom("filtered")
             .resizable(true)
@@ -1226,6 +1276,20 @@ impl eframe::App for MlogApp {
         for tab in &mut self.tabs {
             tab.setup_objects(&self.packs, &self.objects_cache);
             tab.update();
+            let marks = tab.findings.poll(&self.findings, &tab.path);
+            tab.add_marks(&marks);
+        }
+        // New findings for the file in view: show them.
+        if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.findings.unseen > 0)
+        {
+            self.findings_open = true;
+        }
+        // With Claude on, findings can arrive from `mlog mcp` at any time.
+        if self.settings.claude.enabled && !self.tabs.is_empty() {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
         // While decompressing, refresh the progress a few times a second.
         if self.tabs.iter().any(|t| {
@@ -1301,6 +1365,7 @@ impl MlogApp {
                 &mut self.settings,
                 saved_in.as_deref(),
                 &self.packs,
+                self.store.audit_log().as_deref(),
             );
             if response.add_pack_folder
                 && let Some(dir) = rfd::FileDialog::new()
@@ -1353,6 +1418,11 @@ impl MlogApp {
         for tab in &mut self.tabs {
             tab.objects = None;
         }
+    }
+
+    #[cfg(test)]
+    pub fn findings_open(&self) -> bool {
+        self.findings_open
     }
 
     #[cfg(test)]

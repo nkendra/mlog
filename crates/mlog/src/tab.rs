@@ -12,6 +12,7 @@ use mlog_core::marks::{Filtered, Marks};
 use mlog_core::pack::{self, Packs};
 use mlog_core::settings::FileState;
 
+use crate::findings_ui::FindingsView;
 use crate::format;
 use crate::log_view::{LogViewState, MAX_LAYOUT_BYTES, Row, RowSource};
 use crate::objects_ui::ObjectsState;
@@ -33,6 +34,8 @@ pub struct Tab {
     pub encoding: Option<Encoding>,
     /// XML objects: set up once the file is open (see `setup_objects`).
     pub objects: Option<ObjectsState>,
+    /// Findings from Claude about this file.
+    pub findings: FindingsView,
     /// The snapshot generation the views were set up for. A reload starts a new one.
     generation: u64,
     pub gunzip: Option<Gunzip>,
@@ -102,6 +105,7 @@ impl Tab {
             marks: Arc::default(),
             encoding: None,
             objects: None,
+            findings: FindingsView::default(),
             generation: 0,
             gunzip,
             message: None,
@@ -195,6 +199,37 @@ impl Tab {
         sample.truncate(n);
         let pack = packs.for_file(&self.path, &sample).cloned().map(Arc::new);
         self.objects = Some(ObjectsState::new(pack, &sample, cache_dir.to_path_buf()));
+    }
+
+    /// Marks lines Claude asked to mark.
+    pub fn add_marks(&mut self, lines: &[u64]) {
+        let marks = Arc::make_mut(&mut self.marks);
+        let added = lines.iter().filter(|&&l| marks.insert(l)).count();
+        match added {
+            0 => {}
+            1 => self.set_message(format!(
+                "Claude marked line {}",
+                format::count(lines[0] + 1)
+            )),
+            n => self.set_message(format!("Claude marked {n} lines")),
+        }
+    }
+
+    /// Goes to the object with path `path`, if the objects are indexed.
+    pub fn goto_object(&mut self, path: &str) {
+        let index = self.objects.as_ref().and_then(|o| o.index.clone());
+        let Some(index) = index else {
+            self.set_message("The objects aren't indexed");
+            return;
+        };
+        match index.find_path(path).and_then(|i| match i {
+            Some(i) => index.get(i).map(Some),
+            None => Ok(None),
+        }) {
+            Ok(Some(o)) => self.jump_to_offset(o.start),
+            Ok(None) => self.set_message(format!("No object has the path {path}")),
+            Err(err) => self.set_message(format!("Can't read the object index: {err}")),
+        }
     }
 
     /// Shows the line holding byte `offset` in the main view.

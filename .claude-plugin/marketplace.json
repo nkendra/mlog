@@ -1,0 +1,14 @@
+{
+  "name": "mlog",
+  "description": "mlog: a fast explorer for huge log, CSV and XML files, and skills for using it from Claude Code.",
+  "owner": {
+    "name": "mlog maintainers"
+  },
+  "plugins": [
+    {
+      "name": "mlog",
+      "source": "./claude-plugin",
+      "description": "Skills for working with huge log, CSV and XML files through mlog's MCP tools."
+    }
+  ]
+}

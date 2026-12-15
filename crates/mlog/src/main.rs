@@ -8,6 +8,7 @@
 mod app;
 mod cli;
 mod config;
+mod findings_ui;
 mod format;
 mod log_view;
 mod objects_ui;

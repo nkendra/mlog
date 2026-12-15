@@ -18,7 +18,7 @@ and the internal packs repo happens alongside the milestone that needs it.
 | **M4 glogg parity, v0.1** | Done; tag after daily use | L | Highlighters. Marks. Tabs. Recent files with positions. Settings (font, theme, density). Session restore. Encoding picker. macOS release build. | Used daily instead of glogg. Tag `v0.1.0`. |
 | **M5 View iteration** ★ | Ongoing | — | From the M3 feedback. Likely: filter stack, context lines, timestamps (go-to-time, histogram), multiple filtered views. | Agreed per iteration. |
 | **M6 XML objects and 3GPP pack** ★ | Core done; review pending | L | Generic XML object index driven by pack rules, saved to the cache. Breadcrumb. Path search, plus class and attribute queries. Object tree. References. Detail pane. Pack discovery v1 (`[packs] paths`, `MLOG_PACK_PATH`, schema v1, `extends`, Packs settings page, `mlog packs list`, `check`, `add`, `update` and `init`, `docs/packs.md`). Create `nkendra/mlog-3gpp` with the bulk CM pack and fictional test files. | On a 20 GB bulk CM export, finding an object by DN pattern and jumping to it takes seconds. The breadcrumb shows the DN at the cursor. References are clickable. **User tests with real files.** |
-| **M7 Claude via MCP** ★ | In progress | M | Query layer, including object tools and check results. Error templates. JSONL and object-class profiles. Redaction. Findings store and audit log. `mlog mcp` and the GUI endpoint. Findings panel. Public Claude Code plugin and generic skills. `mlog setup claude`. Off by default; `team.toml`. | Set up in three steps or fewer. Triage and "review these cells for inconsistent settings" both produce findings in mlog. **User reviews usefulness.** |
+| **M7 Claude via MCP** ★ | Done; review pending | M | Query layer, including object tools and check results. Error templates. JSONL and object-class profiles. Redaction. Findings store and audit log. `mlog mcp` and the GUI endpoint. Findings panel. Public Claude Code plugin and generic skills. `mlog setup claude`. Off by default; `team.toml`. | Set up in three steps or fewer. Triage and "review these cells for inconsistent settings" both produce findings in mlog. **User reviews usefulness.** |
 | **M8 Plugins and checks** | | M | Pack rules v2 (parent classes, values and ranges, required attributes, reference consistency). Plugin protocol and host API. Python helper library. Plugin capabilities in the UI and through MCP. `[[tools]]` and `[[decoders]]`. Trust prompts. `mlog plugins test`. `mlog-plugin-authoring` skill. Example plugin. | Claude Code writes a working plugin from a short description, and teammates get it with `git pull`. A Python plugin meets the speed targets. |
 | **M9 Records and tables** ★ | | L | CSV and flat XML record scanners. CSV/TSV table view with filters, sorting and a row detail pane. Object table view. | A multi-GB CSV filters by column. Every cell in a 20 GB export appears in one sortable table. **User tests with real data.** |
 | **M10 gzip v2 (optional)** | Deferred | M | Only if v1's disk use or open time hurts. Checkpoint index, random access, parallel search. | A 20 GB `.gz` opens without a full copy. A random line appears in under 50 ms. |
@@ -168,15 +168,28 @@ Notes:
 - **Cosmetic:** a Find References match also colours the `<` after the path, since the regex
   needs to see where the path ends.
 
-**2026-12-14, M7 part 1 (engine and server).** `mlog_core::query` (bounded, redacted,
-read-only tools; lines from 1), `redact` (pseudonyms such as `<ip-3>`, turned back into values
-in requests), `findings` (a JSON Lines store per file), and the `mlog-ai` crate: an rmcp 3.14
-stdio server with 16 tools and an audit log. `mlog mcp` refuses unless `[claude] enabled`;
-`mlog setup claude` explains, and `--apply` turns it on and runs `claude mcp add`. On the
-56.6 GiB export: object tools 0.4 to 1.7 s, a whole-file search or error summary 18 to 24 s.
-**Left for M7:** the GUI findings panel and Claude settings section, the public Claude Code
-plugin and generic skills, JSONL profiles, the live GUI endpoint, `team.toml`, and docs
-(architecture 9, README).
+**2026-12-15, M7 done, pending the user's review of usefulness.** Results are in
+`benchmarks.md`. Notes:
+
+- **Query layer** (`mlog_core::query`): 16 bounded, redacted, read-only tools over lines,
+  searches, error templates and XML objects, plus findings and marks (architecture 9.2). Lines
+  count from 1. `profile_class` is the tool for "review these cells for inconsistent
+  settings": per attribute, presence, distinct values, commonest values and ranges over a
+  sample, varying attributes first.
+- **Redaction** (`redact`): pseudonyms such as `<ip-3>` for IPs, emails, MACs and tokens (all on
+  by default) and custom regexes; pseudonyms in requests are restored.
+- **Server** (`mlog-ai`, rmcp 3.14 over stdio) with an audit log. `mlog mcp` refuses unless
+  `[claude] enabled`. `mlog setup claude` explains what Claude can see; `--apply` turns it on
+  and runs `claude mcp add` (three steps or fewer, as planned).
+- **GUI:** a findings panel (View > Findings) that opens when Claude records something; marks
+  from Claude join the file's marks; a Claude section in Settings (on/off, redaction, audit
+  log). Findings travel through an append-only store the GUI polls (D24).
+- **Plugin:** `claude-plugin/` with the `mlog-triage`, `mlog-structured-review` and
+  `mlog-pack-authoring` skills; `.claude-plugin/marketplace.json` makes the repo a
+  marketplace. `claude plugin validate` passes (no icon yet).
+- **Not done:** JSON Lines structure profiles (with M9's record scanners), `check_results` (M8),
+  a live endpoint in the GUI (not needed, D24), `team.toml` defaults, and a per-run cost display
+  (only relevant to the M11 in-app assistant).
 
 ## Risks
 

@@ -260,6 +260,24 @@ ancestors and their ids, through the index's block cache.
 | References are clickable | Yes, checked when the cursor arrives (under 0.1 s); missing targets flagged |
 | User tests with real files | Pending |
 
+## M7 results (2026-12-15)
+
+`mlog mcp` (release build) driven over stdio by a small MCP client; times include the JSON-RPC
+round trip.
+
+| Tool | 2 GiB generated inventory | 56.6 GiB export |
+|---|---|---|
+| `file_info`, first call (indexes the lines) | 0.6 s | 20.0 s |
+| `object_classes` (index cached for the export; built for the inventory) | 2.3 s | 0.4 s |
+| `profile_class`, 300 to 500 objects | 0.06 s | 0.6 s (18 KB answer) |
+| `find_objects`, one class | 0.09 s | 1.7 s |
+| `search`, whole file, first page | | 18.6 s |
+| `error_summary`, whole file | 0.5 s | 24.4 s |
+| `get_object`, `object_references` | under 0.15 s | |
+
+A whole-file search runs at disk speed for the export, which is larger than memory; its results
+are kept, so later pages and counts of the same pattern are immediate.
+
 ## Reproducing
 
 ```sh

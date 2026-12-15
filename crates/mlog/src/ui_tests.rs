@@ -1125,3 +1125,51 @@ fn big_objects_timing() {
         );
     }
 }
+
+#[test]
+fn findings_from_claude_appear() {
+    use mlog_core::findings::{Finding, Kind, Severity};
+    let dir = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let log = sample_log(dir.path(), "app.log", 300_000);
+    let store = Store::in_dir(config.path());
+    let findings = store.findings();
+    let mut harness = harness_with(vec![log.clone()], store);
+    settle(&mut harness);
+    assert!(!harness.state().findings_open());
+
+    // What `mlog mcp` writes, from another process.
+    let file = std::fs::canonicalize(&log).unwrap();
+    let finding = |kind, line, title: &str| Finding {
+        id: 0,
+        file: file.clone(),
+        kind,
+        severity: Severity::Error,
+        line: Some(line),
+        object: None,
+        title: title.into(),
+        detail: "Every write fails from here on.".into(),
+        source: "claude".into(),
+    };
+    findings
+        .add(finding(Kind::Finding, 120, "Disk full"))
+        .unwrap();
+    findings.add(finding(Kind::Mark, 200, "")).unwrap();
+    step_until(&mut harness, "the findings", |app| {
+        app.tabs()[0].findings.list.len() == 1
+    });
+    // The panel opens by itself, and the mark joins the file's marks.
+    assert!(harness.state().findings_open());
+    assert!(marks(&harness).contains(&200));
+    harness.get_by_label("Disk full");
+    screenshot(&mut harness, "findings");
+
+    harness.get_by_label("line 121").click();
+    harness.run_steps(2);
+    assert_eq!(cursor(&harness), Some(120));
+
+    harness.get_by_label("Clear").click();
+    harness.run_steps(2);
+    assert!(harness.state().tabs()[0].findings.list.is_empty());
+    assert!(findings.list(&file).unwrap().is_empty());
+}

@@ -28,6 +28,11 @@ impl Marks {
         }
     }
 
+    /// Marks `line`. Returns false if it was already marked.
+    pub fn insert(&mut self, line: u64) -> bool {
+        self.lines.insert(line)
+    }
+
     pub fn contains(&self, line: u64) -> bool {
         self.lines.contains(&line)
     }

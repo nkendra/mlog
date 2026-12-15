@@ -1,0 +1,9 @@
+{
+  "name": "mlog",
+  "version": "0.1.0",
+  "description": "Skills for triaging huge logs and reviewing large XML exports with mlog's MCP tools, and for writing mlog packs.",
+  "license": "MIT",
+  "author": {
+    "name": "mlog maintainers"
+  }
+}

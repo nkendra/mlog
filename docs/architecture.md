@@ -457,34 +457,41 @@ tables), and Claude reads those plus tens of specific records through tools.
 
 ### 9.2 Tools (`mlog-core::query`)
 
-All results are capped (roughly 20 KB), with long lines truncated and offset and limit for
-paging. Everything except annotations is read-only.
+All results are capped (about 20 KB), with long lines cut and `offset` and `limit` for paging.
+Lines count from 1. Everything except findings and marks is read-only. Answers are compact JSON.
 
 | Tool | Purpose |
 |---|---|
-| `list_files`, `file_info` | Open documents: size, records, encoding, detected format, matching pack and skill, time range. |
-| `search`, `count` | Matches with a total count; counts bucketed by time or position. |
-| `read_lines`, `context` | A bounded range, or ±N lines around a line. |
-| `error_summary`, `template_examples` | Top error templates with counts and samples. |
-| `structure_profile`, `get_record` | Anomaly candidates; one record pretty-printed. |
-| `mo_find`, `mo_get`, `mo_children`, `mo_references` | Object search and navigation by path, class or attribute. |
-| `check_results` | Results of built-in and pack-defined checks. |
-| Plugin tools | Re-exported plugin capabilities. |
-| `add_finding`, `add_mark` | Annotation only. Writes to mlog's findings store, which the GUI shows. |
+| `list_files`, `file_info` | Files open in mlog or recent; size, lines, encoding, longest line, the pack and its skill, whether it's XML. |
+| `search`, `count` | Matches with a total count and pages; counts in equal parts of the file. The last 4 complete searches per file are kept. |
+| `read_lines`, `context` | A bounded range, or lines around a line. |
+| `error_summary` | Lines matching a pattern (default: error words), grouped by template (numbers, ids, addresses and quoted text replaced), with counts, first and last line and an example. Reads up to 100,000 matching lines spread over the file. |
+| `object_classes`, `find_objects`, `get_object`, `object_children`, `object_references` | XML objects: counts per class, path patterns, one object's XML, children, lines that refer to it. |
+| `profile_class` | For a sample of a class's objects (up to 2,000): per attribute, presence, distinct values, commonest values, numeric range. Varying attributes first; constant ones as name and value. |
+| `add_finding`, `add_mark`, `list_findings` | Annotation only: the findings store, which the GUI shows. |
+| Later | `structure_profile` for JSON Lines, `check_results` (M8), plugin tools. |
 
 ### 9.3 Path A: MCP for Claude Code (M7)
 
-- **Server.** `mlog mcp` is a subcommand of the same binary, built on `rmcp`, the official Rust
-  MCP SDK.
-- **Live GUI.** The running GUI can serve the same tools on localhost, so findings and marks
-  appear immediately.
-- **Skills.** The public `mlog` Claude Code plugin provides generic skills (`mlog-triage`,
-  `mlog-structured-review`, `mlog-pack-authoring`, `mlog-plugin-authoring`). Pack repos provide
-  domain and vendor skills, and `file_info` tells Claude which one applies.
+- **Server.** `mlog mcp` is a subcommand of the same binary. It runs `mlog-ai`'s server, built
+  on `rmcp` 3, over stdio. Each tool runs the synchronous query layer on a blocking thread.
+  Files are opened on first use and kept open for the session; the object index is shared with
+  the GUI through the cache folder.
+- **Findings reach the GUI** through the findings store: one JSON Lines file per file, in the
+  data folder, appended to by `mlog mcp`. The GUI checks it once a second, shows findings in a
+  panel that opens when new ones arrive, and adds marks to the file's marks. A live endpoint in
+  the GUI isn't needed for this, so it is deferred.
+- **Skills.** The public plugin in `claude-plugin/` (marketplace in `.claude-plugin/`) has
+  `mlog-triage`, `mlog-structured-review` and `mlog-pack-authoring`. `mlog-plugin-authoring`
+  comes with plugins (M8). Pack repos provide domain and vendor skills, and `file_info` names
+  the one that applies.
 - **Setup in three steps or fewer:**
   1. install mlog;
-  2. run `mlog setup claude`, which registers the MCP server after asking;
-  3. team members only: run the internal repo's setup script.
+  2. run `mlog setup claude`, which explains what Claude can see, then
+     `mlog setup claude --apply`, which turns Claude on in mlog's settings and runs
+     `claude mcp add --scope user mlog -- <mlog> mcp`;
+  3. optionally install the plugin for the skills, and team members run the internal repo's
+     setup script.
 
 ### 9.4 Path B: in-app assistant (decision at M11)
 
@@ -505,13 +512,17 @@ If it's built, the in-app assistant works like this:
 
 ### 9.5 Privacy and safety
 
-- **Off by default.** Public builds ship with Claude features off. A team turns them on in
-  `team.toml`.
+- **Off by default.** `[claude] enabled` is off, and `mlog mcp` refuses to answer until it is
+  on (`mlog setup claude --apply`, or Settings > Claude). `team.toml` defaults come later.
 - **Explicit action.** Nothing leaves the machine except through an explicit Claude action, and
   the first use explains what is sent.
-- **Redaction.** Masks in the query layer (IPs, emails, MACs, hostnames, tokens, custom regexes)
-  use consistent pseudonyms, and they apply to every client.
-- **Audit log.** A record of every tool call and the bytes it returned.
+- **Redaction.** Masks in the query layer (IPv4 and IPv6 addresses, emails, MACs, tokens of 32
+  or more mixed letters and digits, and custom regexes; all on by default except custom) use
+  consistent pseudonyms such as `<ip-3>`, and they apply to every client. A pseudonym in a
+  request is turned back into its value, so Claude can search for it. Hostnames aren't masked:
+  too many false positives in logs.
+- **Audit log.** `audit.jsonl` in the data folder: time, tool, arguments, whether it worked, the
+  bytes returned and the time taken, for every call.
 - **Prompt injection.** Log content is untrusted data. The tools are read-only except for
   annotations: no shell, no file writes, no network.
 
@@ -585,6 +596,7 @@ possible without a rewrite:
 | D20 | Search results as compact `LineSet`s (array or bitmap per 65,536 lines). | A search can match most of a billion lines; a `Vec<u64>` would need gigabytes. |
 | D21 | The object index on disk in the cache folder, 24 bytes per object plus ids, read through a block cache; no path hash table. | A real export has 54M objects: 2.2 GiB, too much for memory. Pattern search with subtree skipping answers exact lookups in about 60 ms, so a hash table isn't needed. The index is derived data, so the cache folder suits it, unlike the gzip copy (D13). |
 | D22 | Our own XML tag scanner for the object index, not `quick-xml`. | It only needs tags, attributes and an occasional text, and reads 1.1 GiB/s with 16 MB of memory. Object boundaries need byte offsets, which a tag scanner gives directly. |
+| D24 | Findings reach the GUI through an append-only store the GUI polls, not a live endpoint. | `mlog mcp` runs in Claude Code's process tree, separate from the GUI. A shared file works whether or not the GUI is running, and polling one `stat` a second costs nothing. |
 | D23 | Find Objects in its own window listing paths, not in the filtered view. | The filtered view lists lines; object results are best read as paths. Find References does fill the filtered view, as a text search. |
 
 ## 14. Dependencies

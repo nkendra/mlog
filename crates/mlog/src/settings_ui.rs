@@ -118,6 +118,7 @@ pub fn settings_window(
     settings: &mut Settings,
     saved_in: Option<&Path>,
     packs: &Packs,
+    audit_log: Option<&Path>,
 ) -> SettingsResponse {
     let mut out = SettingsResponse::default();
     egui::Window::new("Settings")
@@ -212,6 +213,9 @@ pub fn settings_window(
             ui.add_space(6.0);
             ui.separator();
             packs_section(ui, settings, packs, &mut out);
+            ui.add_space(6.0);
+            ui.separator();
+            claude_section(ui, settings, audit_log);
             if let Some(path) = saved_in {
                 ui.add_space(8.0);
                 ui.label(
@@ -411,4 +415,62 @@ fn packs_section(ui: &mut Ui, settings: &mut Settings, packs: &Packs, out: &mut 
                 .small(),
         );
     }
+}
+
+/// Claude: whether `mlog mcp` answers, what is redacted, and the audit log.
+fn claude_section(ui: &mut Ui, settings: &mut Settings, audit_log: Option<&Path>) {
+    let claude = &mut settings.claude;
+    ui.horizontal(|ui| {
+        ui.strong("Claude");
+        ui.label(
+            RichText::new("Claude Code asks mlog about files through MCP tools")
+                .weak()
+                .small(),
+        );
+    });
+    ui.checkbox(
+        &mut claude.enabled,
+        "Let Claude Code use mlog's tools (mlog mcp)",
+    )
+    .on_hover_text(
+        "Claude gets answers of at most about 20 KB, only when it asks; never whole files",
+    );
+    ui.add_enabled_ui(claude.enabled, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Replace with pseudonyms:");
+            ui.checkbox(&mut claude.redact.ip, "IP addresses");
+            ui.checkbox(&mut claude.redact.email, "emails");
+            ui.checkbox(&mut claude.redact.mac, "MAC addresses");
+            ui.checkbox(&mut claude.redact.tokens, "tokens and keys");
+        });
+        if !claude.redact.custom.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "Also {} custom patterns from settings.toml",
+                    claude.redact.custom.len()
+                ))
+                .weak()
+                .small(),
+            );
+        }
+        let mut audit = !claude.no_audit;
+        if ui.checkbox(&mut audit, "Log every tool call").changed() {
+            claude.no_audit = !audit;
+        }
+        if let Some(path) = audit_log.filter(|_| audit) {
+            ui.label(
+                RichText::new(format!("Log: {}", path.display()))
+                    .weak()
+                    .small(),
+            );
+        }
+        ui.label(
+            RichText::new(
+                "To register mlog with Claude Code, run `mlog setup claude --apply` in a terminal. \
+                 Changes here apply to the next Claude Code session.",
+            )
+            .weak()
+            .small(),
+        );
+    });
 }
