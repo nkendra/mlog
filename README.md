@@ -33,7 +33,8 @@ watching) and goes further:
 - gzip-compressed logs opened directly.
 - CSV and TSV files, and XML records, as sortable, filterable tables with column statistics.
 - Nested XML and JSON: object paths, parent/child navigation, structure profiles.
-- Packs and plugins that add domain knowledge (formats, rules, checks) without changing mlog.
+- Packs and plugins that add domain knowledge (formats, rules, checks, decoders for binary
+  formats) without changing mlog.
 - Optional Claude integration through MCP, off by default, for triaging errors and reviewing
   unusual records.
 

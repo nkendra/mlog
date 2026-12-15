@@ -1,0 +1,13 @@
+# A pack with a decoder for "frame" files, a made-up binary format, so mlog can show them as
+# text (docs/plugins.md, Decoders). Used by mlog's tests.
+id = "example-frames"
+schema_version = 1
+name = "Example frames"
+description = "Decodes the fictional .frm binary format to log lines."
+
+[[decoders]]
+id = "frames-text"
+title = "frame records"
+extensions = ["frm"]
+magic = "46 52 4d 01"       # "FRM" and format version 1
+command = ["python3", "tools/decode_frames.py", "{file}"]

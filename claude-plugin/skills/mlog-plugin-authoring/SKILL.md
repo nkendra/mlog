@@ -78,6 +78,25 @@ plugin.run()
 - Lines count from 1. A finding's `object` is a path, as `table` and `find` give them.
 - Keep vendor names, real values and real samples out of packs meant for sharing.
 
+## Decoders
+
+A decoder turns a binary format into text. It reads the file named in `{file}` and prints
+text to stdout; messages go to stderr, and a non-zero exit marks a failure (what was printed
+is kept). Name files by `extensions`, `magic` (hex of the first bytes) or both:
+
+```toml
+[[decoders]]
+id = "frames-text"
+title = "frame records"
+extensions = ["frm"]
+magic = "46 52 4d 01"
+command = ["python3", "tools/decode_frames.py", "{file}"]
+```
+
+Stream the output (write records as they're decoded, not at the end) so mlog can show the
+start while the rest decodes. Try it with `mlog decode SAMPLE --pack DIR`. The example is
+`testdata/packs/example-frames` in the mlog repo.
+
 ## Tools
 
 A tool runs a command on the current file and shows its output, with no protocol:

@@ -225,6 +225,24 @@ pub enum Command {
         #[arg(long, value_name = "N", default_value_t = 0)]
         show: usize,
     },
+    /// Decode a binary file to text with a pack's decoder: FILE.txt next to it (or --out), via
+    /// a .partial file.
+    Decode {
+        file: PathBuf,
+        /// Use this pack folder's decoder. Naming the folder is the permission: it needn't be
+        /// trusted.
+        #[arg(long)]
+        pack: Option<PathBuf>,
+        /// Output path. Default: FILE.txt.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Delete an existing output or leftover .partial file first.
+        #[arg(long)]
+        force: bool,
+        /// Trust the decoder first, as it is now.
+        #[arg(long, conflicts_with = "pack")]
+        trust: bool,
+    },
     /// Decompress a .gz file to a visible file next to it (or to --out), via a .partial file.
     Gunzip {
         file: PathBuf,
@@ -252,9 +270,9 @@ pub enum SetupTarget {
 
 #[derive(Subcommand)]
 pub enum PluginsCommand {
-    /// The plugins and tools of the packs mlog finds, and whether each is trusted.
+    /// The plugins, tools and decoders of the packs mlog finds, and whether each is trusted.
     List,
-    /// Trust a plugin or tool as it is now: PACK/ID, as `mlog plugins list` shows them.
+    /// Trust a plugin, tool or decoder as it is now: PACK/ID, as `mlog plugins list` shows them.
     Trust { name: String },
     /// Run an analyzer on a file. Its findings are saved, as from the app, and printed.
     Run {
@@ -310,6 +328,13 @@ pub fn run(command: Command) -> ExitCode {
             max_bytes,
         } => print_lines(&file, first, count, max_bytes),
         Command::Gunzip { file, out, force } => gunzip(&file, out, force),
+        Command::Decode {
+            file,
+            pack,
+            out,
+            force,
+            trust,
+        } => decode_cmd(&file, pack, out, force, trust),
         Command::Replace {
             file,
             pattern,
@@ -759,6 +784,112 @@ fn print_lines(path: &Path, first: u64, count: u64, max_bytes: usize) -> io::Res
         writeln!(out, "{:>width$}  {text}{marker}", number + 1)?;
     }
     Ok(())
+}
+
+/// `mlog decode FILE`: a pack decoder's text, written next to the file.
+fn decode_cmd(
+    path: &Path,
+    pack_dir: Option<PathBuf>,
+    out: Option<PathBuf>,
+    force: bool,
+    trust_it: bool,
+) -> io::Result<()> {
+    use mlog_core::decoder;
+    use mlog_core::plugin::Runnable;
+    let store = Store::default_location();
+    let packs = match &pack_dir {
+        Some(dir) => {
+            let settings = store.load_settings().0;
+            let chosen = Pack::load(dir).map_err(io::Error::other)?;
+            let chosen = store
+                .discover_packs(&settings)
+                .resolve_with(chosen)
+                .map_err(io::Error::other)?;
+            pack::Packs {
+                packs: vec![chosen],
+                problems: Vec::new(),
+            }
+        }
+        None => store.discover_packs(&store.load_settings().0),
+    };
+    let Some((pack, decl)) = decoder::find(&packs, path)? else {
+        return Err(io::Error::other(format!(
+            "no pack decoder is for {}{}",
+            path.display(),
+            if pack_dir.is_some() {
+                " in that pack"
+            } else {
+                " (`mlog plugins list` shows the decoders mlog finds)"
+            }
+        )));
+    };
+    let runnable = Runnable::decoder(pack, decl);
+    if pack_dir.is_none() {
+        let trust = store.trust();
+        if trust_it {
+            trust.trust(&runnable)?;
+        } else if !trust.is_trusted(&runnable) {
+            return Err(io::Error::other(format!(
+                "{}/{} isn't trusted. It runs {}. Trust it with --trust, or `mlog plugins trust {}/{}`",
+                pack.id,
+                decl.id,
+                runnable.describe(),
+                pack.id,
+                decl.id
+            )));
+        }
+    }
+    let output = out.unwrap_or_else(|| decoder::default_output(path));
+    let partial = gzip::partial_path(&output);
+    for existing in [&output, &partial] {
+        if existing.exists() {
+            if !force {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "{} already exists. Open it directly, or use --force to decode again.",
+                        existing.display()
+                    ),
+                ));
+            }
+            std::fs::remove_file(existing)?;
+        }
+    }
+    eprintln!(
+        "{} -> {} with {}/{} ({})",
+        path.display(),
+        output.display(),
+        pack.id,
+        decl.id,
+        decl.title
+    );
+    let started = Instant::now();
+    let progress = gzip::Progress::default();
+    match decoder::run(
+        decl,
+        path,
+        &output,
+        &AtomicBool::new(false),
+        &progress,
+        |_| {},
+    ) {
+        Ok(gzip::Outcome::Complete { bytes }) => {
+            let seconds = started.elapsed().as_secs_f64();
+            println!(
+                "wrote:    {} ({}) in {seconds:.2} s",
+                output.display(),
+                format::bytes(bytes)
+            );
+            Ok(())
+        }
+        Ok(gzip::Outcome::Cancelled) => Err(io::Error::other("cancelled")),
+        Err(e) => {
+            if partial.exists() {
+                eprintln!("What was decoded is in {}.", partial.display());
+            }
+            Err(e)
+        }
+    }
 }
 
 fn gunzip(gz: &Path, out: Option<PathBuf>, force: bool) -> io::Result<()> {
@@ -1328,6 +1459,29 @@ fn plugins_cmd(command: PluginsCommand) -> io::Result<()> {
                         writeln!(out, "    {:<24} {}", a.name, a.title)?;
                     }
                 }
+                for d in &p.decoders {
+                    any = true;
+                    let r = Runnable::decoder(p, d);
+                    let mut handles: Vec<String> =
+                        d.extensions.iter().map(|e| format!("*.{e}")).collect();
+                    if let Some(m) = &d.magic {
+                        handles.push(format!("starting {m}"));
+                    }
+                    writeln!(
+                        out,
+                        "{}/{}  decoder, {}\n  {}\n    {} ({})",
+                        p.id,
+                        d.id,
+                        if trust.is_trusted(&r) {
+                            "trusted"
+                        } else {
+                            "not trusted"
+                        },
+                        r.describe(),
+                        d.title,
+                        handles.join(", ")
+                    )?;
+                }
                 for tool in &p.tools {
                     any = true;
                     let r = Runnable::tool(p, tool);
@@ -1347,7 +1501,7 @@ fn plugins_cmd(command: PluginsCommand) -> io::Result<()> {
                 }
             }
             if !any {
-                writeln!(out, "No packs with plugins or tools.")?;
+                writeln!(out, "No packs with plugins, tools or decoders.")?;
             }
             Ok(())
         }
@@ -1364,9 +1518,11 @@ fn plugins_cmd(command: PluginsCommand) -> io::Result<()> {
                 Runnable::plugin(pack, p)
             } else if let Some(t) = pack.tools.iter().find(|t| t.id == id) {
                 Runnable::tool(pack, t)
+            } else if let Some(d) = pack.decoders.iter().find(|d| d.id == id) {
+                Runnable::decoder(pack, d)
             } else {
                 return Err(io::Error::other(format!(
-                    "{pack_id} has no plugin or tool {id:?}"
+                    "{pack_id} has no plugin, tool or decoder {id:?}"
                 )));
             };
             trust.trust(&r)?;

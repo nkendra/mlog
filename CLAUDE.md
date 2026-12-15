@@ -57,6 +57,7 @@ cargo run --release -p mlog-gen -- --help      # formats: log, csv, jsonl, xml (
 cargo run --release -p mlog -- index FILE           # index a file; report lines and speed
 cargo run --release -p mlog -- lines FILE 100 20    # print lines 100-119
 cargo run --release -p mlog -- gunzip FILE.gz       # decompress next to the .gz via .partial
+cargo run --release -p mlog -- decode FILE          # a pack decoder's text, FILE.txt; --trust, --pack DIR
 cargo run --release -p mlog -- search FILE PATTERN  # matching lines; --count, -i, -v, -F, -W
 cargo run --release -p mlog -- objects FILE --find 'Class=*'   # XML object index; --at, --pack DIR
 cargo run --release -p mlog -- check FILE           # object checks; --pack DIR, --examples N

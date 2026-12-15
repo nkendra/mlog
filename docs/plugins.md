@@ -1,8 +1,8 @@
 # Plugins
 
-A pack can include code: **plugins**, which analyze a file and report findings, and **tools**,
-which run a command on the current file and show its output. Both are declared in the pack's
-`mlog-pack.toml` (see `packs.md`). Use them for logic that rules can't express. The design is in
+A pack can include code: **plugins**, which analyze a file and report findings, **tools**,
+which run a command on the current file and show its output, and **decoders**, which turn a
+binary format into text. All are declared in the pack's `mlog-pack.toml` (see `packs.md`). Use them for logic that rules can't express. The design is in
 `architecture.md` section 8.5.
 
 A plugin never reads the big file itself. mlog starts it and asks it to run an analyzer, and
@@ -12,7 +12,8 @@ the plugin does the reasoning.
 
 The example pack `testdata/packs/example-inventory` has a plugin with two analyzers
 (`tools/inventory_plugin.py`) and a tool (`tools/explain_path.py`), for the fictional
-inventory that `mlog-gen xml` writes.
+inventory that `mlog-gen xml` writes. `testdata/packs/example-frames` has a decoder for a
+made-up binary format, with a sample.
 
 ## Declaring them
 
@@ -37,13 +38,42 @@ command = ["python3", "tools/explain_path.py", "{object}"]
 - In a tool's command, `{file}` is the file's path, `{line}` the line at the cursor (from 1)
   and `{object}` the path of the object at the cursor (empty if none). A tool's standard input is
   empty, and mlog shows the first 1 MiB of what it prints, then what it wrote to stderr.
-- A pack that `extends` another gets its plugins and tools too. One with the same `id`
-  replaces the parent's, and each runs in the folder of the pack that declared it.
+- A pack that `extends` another gets its plugins, tools and decoders too. One with the same
+  `id` replaces the parent's, and each runs in the folder of the pack that declared it.
+
+## Decoders
+
+A decoder turns files of a binary format into text that mlog can show, search and index:
+
+```toml
+[[decoders]]
+id = "frames-text"
+title = "frame records"                       # "This looks like frame records"
+extensions = ["frm"]                          # file name endings
+magic = "46 52 4d 01"                         # the bytes files start with, in hex
+command = ["python3", "tools/decode_frames.py", "{file}"]
+```
+
+- Give `extensions`, `magic` or both; with both, a file must have both. Packs are tried in
+  order, and the first decoder that fits a file is used, whatever pack detects the file.
+- The command gets the file's path in `{file}` and writes text to its standard output. mlog
+  writes that to `FILE.txt` next to the file (as with a `.gz`: no hidden copies), through
+  `FILE.txt.partial`, and shows the text as it comes. Standard error is for messages. On exit
+  code 0 the partial file takes the final name; otherwise mlog shows the end of standard error
+  and keeps what was decoded for viewing.
+- Opening such a file asks first: **Decode** (**Trust and Decode** the first time, showing the
+  command), **Open the Earlier Text** when `FILE.txt` is already there, or **Open as It Is**.
+  Closing the tab while decoding stops the command.
+- From a shell: `mlog decode FILE` (`--trust` to trust the decoder first, `--force` to decode
+  again, `-o` for another output, `--pack DIR` to use a pack folder's decoder without trust).
+- mlog copies the output as fast as the decoder writes it: on 2 million records of the example
+  format, decoding takes the decoder's own time (6 s for 114 MiB).
 
 ## Trust
 
-A plugin or tool runs only after the user trusts it: the app asks the first time, showing the
-command and the folder it runs in, and `mlog plugins trust PACK/ID` does the same from a shell.
+A plugin, tool or decoder runs only after the user trusts it: the app asks the first time,
+showing the command and the folder it runs in, and `mlog plugins trust PACK/ID` does the same
+from a shell.
 The trust covers the command and the contents of the files in the pack folder that the command
 names (such as `tools/inventory_plugin.py`). When either changes, after a `git pull` for
 example, mlog asks again. Trust is kept in `trusted-plugins.toml` in mlog's data folder.
@@ -161,5 +191,4 @@ trip each.
 ## Not yet
 
 From the design, still to come: search providers (a search-bar mode filled by a plugin),
-actions on lines or objects, derived table columns (with M9's table views), and `[[decoders]]`
-(opening a binary format as text).
+actions on lines or objects, and derived table columns (with M9's table views).

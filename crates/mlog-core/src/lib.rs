@@ -9,6 +9,7 @@
 pub mod checks;
 pub mod column_stats;
 pub mod decode;
+pub mod decoder;
 pub mod document;
 pub mod findings;
 pub mod gzip;

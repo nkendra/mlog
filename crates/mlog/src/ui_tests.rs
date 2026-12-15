@@ -1249,6 +1249,82 @@ fn checks_find_planted_problems() {
     assert_eq!(cursor(&harness), Some(line));
 }
 
+/// Opening a file a pack decoder handles asks first, shows the command until it's trusted,
+/// and decodes into FILE.txt in a new tab; opening it again offers the earlier text, and the
+/// file can always be opened as it is.
+#[test]
+fn pack_decoder_opens_a_binary_file_as_text() {
+    let python = std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !python {
+        eprintln!("python3 not found; skipped");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let frm = dir.path().join("capture.frm");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/packs/example-frames/samples/capture.frm"),
+        &frm,
+    )
+    .unwrap();
+    let mut harness = harness_with(vec![frm.clone()], store_with_packs(config.path()));
+    harness.run_steps(3);
+    assert!(harness.state().has_dialog());
+    assert!(harness.state().tabs().is_empty());
+    harness.get_by_label_contains("This looks like frame records (pack example-frames)");
+    harness.get_by_label_contains("python3 tools/decode_frames.py {file}");
+    screenshot(&mut harness, "decode-prompt");
+    harness.get_by_label("Trust and Decode").click();
+    step_until(&mut harness, "the decoder", |app| {
+        app.tabs().first().is_some_and(|t| {
+            t.gunzip
+                .as_ref()
+                .is_some_and(|g| matches!(g.state, crate::tab::GunzipState::Done { .. }))
+        })
+    });
+    settle(&mut harness);
+    let output = dir.path().join("capture.frm.txt");
+    let tab = &harness.state().tabs()[0];
+    assert_eq!(tab.path, output);
+    let text = std::fs::read_to_string(&output).unwrap();
+    assert_eq!(text.lines().count(), 200);
+    assert!(
+        text.starts_with("2026-01-15T00:00:00.244Z INFO  #0 "),
+        "{}",
+        &text[..60]
+    );
+    assert_eq!(
+        crate::log_view::RowSource::row_count(&tab.file_rows().unwrap()),
+        200
+    );
+    harness.run_steps(2);
+    screenshot(&mut harness, "decoded");
+
+    // Again: trusted now, and the earlier text is there.
+    harness.state_mut().open(&frm);
+    harness.run_steps(2);
+    harness.get_by_label("Decode Again");
+    harness.get_by_label("Open the Earlier Text").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().tabs().len(), 1, "the open tab is reused");
+
+    // As it is: the bytes themselves, which the font draws as boxes, as the app does.
+    harness
+        .ctx
+        .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+    harness.state_mut().open(&frm);
+    harness.run_steps(2);
+    harness.get_by_label("Open as It Is").click();
+    harness.run_steps(2);
+    let tabs = harness.state().tabs();
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(tabs[1].path, frm);
+}
+
 /// A pack plugin runs from the View menu once trusted, its findings appear, and a tool shows its
 /// output for the object at the cursor.
 #[test]

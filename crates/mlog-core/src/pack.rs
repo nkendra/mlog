@@ -56,6 +56,9 @@ pub struct Pack {
     /// Commands to run on the current file, showing their output.
     #[serde(default)]
     pub tools: Vec<ToolDecl>,
+    /// Commands that turn a binary format into text (`docs/plugins.md`).
+    #[serde(default)]
+    pub decoders: Vec<DecoderDecl>,
     /// The folder the pack was read from.
     #[serde(skip)]
     pub dir: PathBuf,
@@ -261,6 +264,64 @@ pub struct ToolDecl {
     pub dir: PathBuf,
 }
 
+/// A command that turns files of a binary format into text: mlog runs it with `{file}`
+/// replaced by the file's path, and shows what it writes to standard output.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DecoderDecl {
+    pub id: String,
+    /// What the format is, shown when mlog offers to decode a file.
+    pub title: String,
+    /// File name endings, such as `"frames"` or `"cap.bin"`.
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub extensions: Vec<String>,
+    /// The bytes files start with, in hex (spaces allowed), such as `"46 52 4d 01"`. With
+    /// `extensions`, a file must have both.
+    #[serde(default)]
+    pub magic: Option<String>,
+    pub command: Vec<String>,
+    #[serde(skip)]
+    pub dir: PathBuf,
+}
+
+impl DecoderDecl {
+    /// The bytes of `magic`, or why it isn't valid hex.
+    pub fn magic_bytes(&self) -> Result<Vec<u8>, String> {
+        let Some(m) = &self.magic else {
+            return Ok(Vec::new());
+        };
+        let digits: Vec<u8> = m.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        if digits.is_empty() || !digits.len().is_multiple_of(2) {
+            return Err(format!("`magic` {m:?} isn't hex bytes"));
+        }
+        digits
+            .chunks(2)
+            .map(|pair| {
+                std::str::from_utf8(pair)
+                    .ok()
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+                    .ok_or_else(|| format!("`magic` {m:?} isn't hex bytes"))
+            })
+            .collect()
+    }
+
+    /// True if this decoder is for `path`, whose first bytes are `sample`.
+    pub fn handles(&self, path: &Path, sample: &[u8]) -> bool {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let by_name = self.extensions.is_empty()
+            || self
+                .extensions
+                .iter()
+                .any(|ext| name.ends_with(&format!(".{}", ext.to_lowercase())));
+        let by_magic = self.magic_bytes().is_ok_and(|m| sample.starts_with(&m));
+        let says_something = !self.extensions.is_empty() || self.magic.is_some();
+        by_name && by_magic && says_something
+    }
+}
+
 /// A rule objects of some classes must follow. Each check is one kind: `parent`, `required`,
 /// or `attribute` with one of `values`, `range`, `pattern` or `refers_back`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -384,6 +445,9 @@ impl Pack {
         for t in &mut pack.tools {
             t.dir = real.clone();
         }
+        for d in &mut pack.decoders {
+            d.dir = real.clone();
+        }
         pack.check()
             .map_err(|e| format!("{}: {e}", file.display()))?;
         Ok(pack)
@@ -465,6 +529,38 @@ impl Pack {
             if t.id.trim().is_empty() || t.title.trim().is_empty() || t.command.is_empty() {
                 return Err(format!(
                     "tools[{i}]: `id`, `title` and `command` are needed"
+                ));
+            }
+        }
+        for (i, d) in self.decoders.iter().enumerate() {
+            if d.id.trim().is_empty() || d.title.trim().is_empty() || d.command.is_empty() {
+                return Err(format!(
+                    "decoders[{i}]: `id`, `title` and `command` are needed"
+                ));
+            }
+            if d.extensions.is_empty() && d.magic.is_none() {
+                return Err(format!(
+                    "decoders[{i}]: give `extensions` or `magic`, to say which files it decodes"
+                ));
+            }
+            d.magic_bytes().map_err(|e| format!("decoders[{i}]: {e}"))?;
+            if !d.command.iter().any(|a| a.contains("{file}")) {
+                return Err(format!(
+                    "decoders[{i}]: the command needs `{{file}}`, where the file's path goes"
+                ));
+            }
+            let ids = self
+                .tools
+                .iter()
+                .map(|t| &t.id)
+                .chain(self.plugins.iter().map(|p| &p.id));
+            if ids
+                .chain(self.decoders[..i].iter().map(|d| &d.id))
+                .any(|id| *id == d.id)
+            {
+                return Err(format!(
+                    "decoders[{i}]: another plugin, tool or decoder is named {:?}",
+                    d.id
                 ));
             }
         }
@@ -644,6 +740,11 @@ fn inherit(pack: &mut Pack, parent: &Pack) {
     for p in &parent.plugins {
         if !pack.plugins.iter().any(|q| q.id == p.id) {
             pack.plugins.push(p.clone());
+        }
+    }
+    for d in &parent.decoders {
+        if !pack.decoders.iter().any(|q| q.id == d.id) {
+            pack.decoders.push(d.clone());
         }
     }
     for t in &parent.tools {

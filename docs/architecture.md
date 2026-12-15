@@ -505,8 +505,10 @@ Claude ignores `mlog-pack.toml` unless `SKILL.md` points to it.
   - Targets: 100,000 rows in under a second, and a check over every object in a 20 GB file in
     seconds once the index exists.
 - **Simple commands.** `[[tools]]` (run a command on the current file with `{file}`, `{line}`
-  and `{object}` filled in, and show its output) and `[[decoders]]` (open a binary format as
-  text; later). Both run with an argument list, never through a shell.
+  and `{object}` filled in, and show its output) and `[[decoders]]` (match files by name
+  ending or leading bytes, and stream the command's output to `FILE.txt` through a `.partial`
+  file, viewable as it grows, like a `.gz`). Both run with an argument list, never through a
+  shell.
 - **Trust.** Commands run only from pack paths you added, and only once trusted. mlog shows each
   command on first run, and again when the command or a file of the pack it names changes (a
   fingerprint of both is kept in `trusted-plugins.toml`). Plugins run as separate processes, so

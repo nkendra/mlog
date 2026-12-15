@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::findings::Kind;
-use crate::pack::{AnalyzerDecl, Pack, PluginDecl, ToolDecl};
+use crate::pack::{AnalyzerDecl, DecoderDecl, Pack, PluginDecl, ToolDecl};
 use crate::query::{NewFinding, SearchArgs, Workspace};
 
 /// The protocol version mlog speaks.
@@ -81,6 +81,15 @@ impl<'a> Runnable<'a> {
             id: &tool.id,
             command: &tool.command,
             dir: &tool.dir,
+        }
+    }
+
+    pub fn decoder(pack: &'a Pack, decoder: &'a DecoderDecl) -> Runnable<'a> {
+        Runnable {
+            pack: &pack.id,
+            id: &decoder.id,
+            command: &decoder.command,
+            dir: &decoder.dir,
         }
     }
 

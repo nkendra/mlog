@@ -54,11 +54,13 @@ pub struct Tab {
     notifier: Notifier,
 }
 
-/// A `.gz` being decompressed for this tab.
+/// A `.gz` being decompressed for this tab, or a file being decoded by a pack decoder.
 pub struct Gunzip {
     pub job: gzip::Job,
     pub compressed_len: u64,
     pub estimated_len: u64,
+    /// The decoder's title, when decoding.
+    pub decoder: Option<String>,
     pub state: GunzipState,
     started: Instant,
 }
@@ -94,6 +96,37 @@ impl Tab {
             job,
             compressed_len: inspection.compressed_len,
             estimated_len: inspection.estimated_len,
+            decoder: None,
+            state: GunzipState::Running,
+            started: Instant::now(),
+        };
+        Ok(Tab::new(output.to_path_buf(), None, Some(gunzip), notifier))
+    }
+
+    /// A tab for a file being decoded by a pack decoder (already trusted). The document opens
+    /// when the partial file exists.
+    pub fn decoding(
+        input: &Path,
+        output: &Path,
+        decoder: mlog_core::pack::DecoderDecl,
+        notifier: Notifier,
+    ) -> io::Result<Tab> {
+        let title = decoder.title.clone();
+        let (from, to) = (input.to_path_buf(), output.to_path_buf());
+        let job = gzip::Job::spawn(
+            input,
+            output,
+            notifier.clone(),
+            "mlog-decode",
+            move |cancel, progress, started| {
+                mlog_core::decoder::run(&decoder, &from, &to, cancel, progress, started)
+            },
+        )?;
+        let gunzip = Gunzip {
+            job,
+            compressed_len: 0,
+            estimated_len: 0,
+            decoder: Some(title),
             state: GunzipState::Running,
             started: Instant::now(),
         };
@@ -534,7 +567,12 @@ impl Tab {
                     let seconds = gunzip.started.elapsed().as_secs_f64();
                     gunzip.state = GunzipState::Done { seconds };
                     finished = Some(format!(
-                        "Decompressed {} in {seconds:.1} s",
+                        "{} {} in {seconds:.1} s",
+                        if gunzip.decoder.is_some() {
+                            "Decoded"
+                        } else {
+                            "Decompressed"
+                        },
                         format::bytes(gunzip.job.written())
                     ));
                 }
@@ -638,7 +676,18 @@ impl Tab {
                 None => {}
             }
         }
-        if let Some(gunzip) = &self.gunzip {
+        if let Some(gunzip) = &self.gunzip
+            && let Some(title) = &gunzip.decoder
+        {
+            match &gunzip.state {
+                GunzipState::Running => parts.push(format!(
+                    "decoding {title}: {} so far",
+                    format::bytes(gunzip.job.written())
+                )),
+                GunzipState::Done { .. } => {}
+                GunzipState::Failed(err) => parts.push(format!("decoding stopped: {err}")),
+            }
+        } else if let Some(gunzip) = &self.gunzip {
             match &gunzip.state {
                 GunzipState::Running => parts.push(format!(
                     "decompressing {} ({} of about {})",

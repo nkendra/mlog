@@ -227,8 +227,9 @@ pub enum JobEvent {
     Finished(io::Result<Outcome>),
 }
 
-/// [`decompress`] on a background thread, for the GUI. Poll [`Job::events`] each frame.
-/// Dropping the job cancels it and waits for the thread, which deletes the partial file.
+/// [`decompress`] (or another producer of a file, such as a decoder) on a background thread,
+/// for the GUI. Poll [`Job::events`] each frame. Dropping the job cancels it and waits for the
+/// thread, which deletes the partial file.
 pub struct Job {
     pub gz: PathBuf,
     pub output: PathBuf,
@@ -245,28 +246,49 @@ impl Job {
         output: &Path,
         wake: std::sync::Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Self> {
+        let (from, to) = (gz.to_path_buf(), output.to_path_buf());
+        Job::spawn(
+            gz,
+            output,
+            wake,
+            "mlog-gunzip",
+            move |cancel, progress, started| decompress(&from, &to, cancel, progress, started),
+        )
+    }
+
+    /// Starts `work`, which writes `output` from `input` with the contract of [`decompress`]:
+    /// through the partial file, calling `started` once it exists.
+    pub fn spawn<W>(
+        input: &Path,
+        output: &Path,
+        wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+        name: &str,
+        work: W,
+    ) -> io::Result<Self>
+    where
+        W: FnOnce(&AtomicBool, &Progress, &mut dyn FnMut(&Path)) -> io::Result<Outcome>
+            + Send
+            + 'static,
+    {
         let progress = std::sync::Arc::new(Progress::default());
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let (tx, events) = std::sync::mpsc::channel();
-        let thread = std::thread::Builder::new()
-            .name("mlog-gunzip".into())
-            .spawn({
-                let (gz, output) = (gz.to_path_buf(), output.to_path_buf());
-                let (progress, cancel) = (progress.clone(), cancel.clone());
-                move || {
-                    let started = |partial: &Path| {
-                        let _ = tx.send(JobEvent::Started {
-                            partial: partial.to_path_buf(),
-                        });
-                        wake();
-                    };
-                    let result = decompress(&gz, &output, &cancel, &progress, started);
-                    let _ = tx.send(JobEvent::Finished(result));
+        let thread = std::thread::Builder::new().name(name.into()).spawn({
+            let (progress, cancel) = (progress.clone(), cancel.clone());
+            move || {
+                let mut started = |partial: &Path| {
+                    let _ = tx.send(JobEvent::Started {
+                        partial: partial.to_path_buf(),
+                    });
                     wake();
-                }
-            })?;
+                };
+                let result = work(&cancel, &progress, &mut started);
+                let _ = tx.send(JobEvent::Finished(result));
+                wake();
+            }
+        })?;
         Ok(Job {
-            gz: gz.to_path_buf(),
+            gz: input.to_path_buf(),
             output: output.to_path_buf(),
             progress,
             cancel,

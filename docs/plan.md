@@ -238,7 +238,7 @@ vendor pack should override by id. The index format went to 2, so indexes are re
   attribute differently, which is for a vendor pack to override.
 - **Real-file speed:** the table of the export's NR cells, which are spread over the whole file, took
   11 s until reads were sized to the objects rather than 1 MiB each; it now takes 4.5 s.
-- **Not done:** `[[decoders]]`, search providers, actions and derived columns (with M9), and the
+- **Not done:** search providers, actions and derived columns (with M9), and the
   exit criterion "Claude Code writes a working plugin from a short description", which needs
   the user's review.
 
@@ -315,6 +315,16 @@ types are flagged. Memory is bounded (1,000 key paths, 1,000 values each). The 1
 generated file (4.2M lines) takes 0.8 s, and all four kinds of planted oddity are found with
 the counts and first lines Python finds. Outliers are left to the minimum and maximum and
 their lines; a GUI view is not done.
+
+**2026-12-15, `[[decoders]]` (from M8).** A pack decoder names files by `extensions`, `magic`
+(leading bytes) or both, and a command that prints text. Opening such a file asks first
+(Decode, Trust and Decode, Open the Earlier Text, Open as It Is), then streams the command's
+output to `FILE.txt` through `.partial` in a tab that shows the text as it comes, with the
+gzip job's machinery. A failure keeps what was decoded and shows the end of stderr;
+cancelling kills the command even when it is silent. `mlog decode FILE` does the same from a
+shell, and `mlog plugins list` and `trust` include decoders. The example pack
+`testdata/packs/example-frames` decodes a made-up binary format. On 2 million records the
+pipe adds nothing to the decoder's 6 s, and the output is byte-identical to the script's.
 
 ## Risks
 

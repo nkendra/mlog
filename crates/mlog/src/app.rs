@@ -85,6 +85,21 @@ enum Dialog {
     Error(String),
     GotoLine { text: String, focus: bool },
     Gzip(GzipPrompt),
+    Decode(DecodePrompt),
+}
+
+/// The question asked before running a pack decoder on a file.
+struct DecodePrompt {
+    input: PathBuf,
+    output: PathBuf,
+    pack: String,
+    decoder: String,
+    title: String,
+    /// The command, as trust shows it.
+    command: String,
+    trusted: bool,
+    /// An earlier result, or a leftover partial file.
+    existing: bool,
 }
 
 /// The question asked before decompressing a `.gz`.
@@ -161,20 +176,44 @@ impl MlogApp {
             self.active = i;
             return;
         }
-        let remembered = self.state.recall(path).cloned();
         match gzip::is_gzip(path) {
             Ok(true) => self.ask_gzip(path, &gzip::default_output(path)),
-            Ok(false) => {
-                let encoding = remembered.as_ref().and_then(|r| r.encoding);
-                match Tab::open(path, self.notifier.clone(), encoding) {
-                    Ok(mut tab) => {
-                        if let Some(state) = &remembered {
-                            tab.restore(state);
-                        }
-                        self.add_tab(tab);
-                    }
-                    Err(err) => self.error(format!("Can't open {}: {}", path.display(), err)),
+            Ok(false) => match mlog_core::decoder::find(&self.packs, path) {
+                Ok(Some((pack, decoder))) => {
+                    let runnable = mlog_core::plugin::Runnable::decoder(pack, decoder);
+                    let output = mlog_core::decoder::default_output(path);
+                    let existing = output.exists() || gzip::partial_path(&output).exists();
+                    self.dialog = Some(Dialog::Decode(DecodePrompt {
+                        input: path.to_path_buf(),
+                        output,
+                        pack: pack.id.clone(),
+                        decoder: decoder.id.clone(),
+                        title: decoder.title.clone(),
+                        command: runnable.describe(),
+                        trusted: self.store.trust().is_trusted(&runnable),
+                        existing,
+                    }));
                 }
+                _ => self.open_as_is(path),
+            },
+            Err(err) => self.error(format!("Can't open {}: {}", path.display(), err)),
+        }
+    }
+
+    /// Opens `path` as text, whatever it is.
+    fn open_as_is(&mut self, path: &Path) {
+        if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
+            self.active = i;
+            return;
+        }
+        let remembered = self.state.recall(path).cloned();
+        let encoding = remembered.as_ref().and_then(|r| r.encoding);
+        match Tab::open(path, self.notifier.clone(), encoding) {
+            Ok(mut tab) => {
+                if let Some(state) = &remembered {
+                    tab.restore(state);
+                }
+                self.add_tab(tab);
             }
             Err(err) => self.error(format!("Can't open {}: {}", path.display(), err)),
         }
@@ -888,6 +927,15 @@ impl MlogApp {
                     }
                 });
             }
+            Dialog::Decode(prompt) => {
+                egui::Modal::new(Id::unique("decode")).show(ctx, |ui| {
+                    ui.set_max_width(560.0);
+                    action = decode_prompt(ui, prompt);
+                    if action.is_some() {
+                        close = true;
+                    }
+                });
+            }
         }
         if close {
             self.dialog = None;
@@ -902,12 +950,7 @@ impl MlogApp {
                 }
             }
             Some(DialogAction::Decompress { gz, output }) => self.start_gunzip(&gz, &output),
-            Some(DialogAction::OpenExisting(path)) => {
-                match Tab::open(&path, self.notifier.clone(), None) {
-                    Ok(tab) => self.add_tab(tab),
-                    Err(err) => self.error(format!("Can't open {}: {}", path.display(), err)),
-                }
-            }
+            Some(DialogAction::OpenExisting(path)) => self.open_as_is(&path),
             Some(DialogAction::Replace { gz, output, remove }) => {
                 for path in &remove {
                     if let Err(err) = std::fs::remove_file(path)
@@ -919,6 +962,15 @@ impl MlogApp {
                 }
                 self.start_gunzip(&gz, &output);
             }
+            Some(DialogAction::Decode {
+                input,
+                output,
+                pack,
+                decoder,
+                trust,
+                replace,
+            }) => self.start_decode(&input, &output, &pack, &decoder, trust, replace),
+            Some(DialogAction::OpenAsIs(path)) => self.open_as_is(&path),
             Some(DialogAction::ChooseFolder(gz)) => {
                 if let Some(folder) = rfd::FileDialog::new()
                     .set_title("Decompress into")
@@ -930,6 +982,59 @@ impl MlogApp {
                 }
             }
             Some(DialogAction::Cancel) | None => {}
+        }
+    }
+
+    fn start_decode(
+        &mut self,
+        input: &Path,
+        output: &Path,
+        pack_id: &str,
+        decoder_id: &str,
+        trust: bool,
+        replace: bool,
+    ) {
+        let Some((pack, decoder)) =
+            self.packs
+                .packs
+                .iter()
+                .find(|p| p.id == pack_id)
+                .and_then(|p| {
+                    p.decoders
+                        .iter()
+                        .find(|d| d.id == decoder_id)
+                        .map(|d| (p, d))
+                })
+        else {
+            self.error(format!("The decoder {pack_id}/{decoder_id} is gone"));
+            return;
+        };
+        let runnable = mlog_core::plugin::Runnable::decoder(pack, decoder);
+        let trusted = self.store.trust();
+        if trust && let Err(e) = trusted.trust(&runnable) {
+            self.error(format!("Can't save the trust: {e}"));
+            return;
+        }
+        // Checked again: the command or its files may have changed since the question.
+        if !trusted.is_trusted(&runnable) {
+            self.error(format!(
+                "{pack_id}/{decoder_id} changed since it was trusted; open the file again"
+            ));
+            return;
+        }
+        if replace {
+            for path in [output.to_path_buf(), gzip::partial_path(output)] {
+                if let Err(err) = std::fs::remove_file(&path)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    self.error(format!("Can't delete {}: {}", path.display(), err));
+                    return;
+                }
+            }
+        }
+        match Tab::decoding(input, output, decoder.clone(), self.notifier.clone()) {
+            Ok(tab) => self.add_tab(tab),
+            Err(err) => self.error(format!("Can't decode {}: {}", input.display(), err)),
         }
     }
 
@@ -990,7 +1095,90 @@ enum DialogAction {
     },
     OpenExisting(PathBuf),
     ChooseFolder(PathBuf),
+    Decode {
+        input: PathBuf,
+        output: PathBuf,
+        pack: String,
+        decoder: String,
+        /// Trust the decoder first.
+        trust: bool,
+        /// Delete an earlier result first.
+        replace: bool,
+    },
+    OpenAsIs(PathBuf),
     Cancel,
+}
+
+/// The "open a file a pack decoder handles" question: decode it to text (trusting the
+/// decoder first if need be), open an earlier result, or open the file as it is.
+fn decode_prompt(ui: &mut Ui, p: &DecodePrompt) -> Option<DialogAction> {
+    let name = |path: &Path| {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let mut action = None;
+    ui.heading(format!("Open {}", name(&p.input)));
+    ui.add_space(6.0);
+    ui.label(format!(
+        "This looks like {} (pack {}). Its decoder can turn it into text in {}, next to it, \
+         and mlog shows the text as it comes.",
+        p.title,
+        p.pack,
+        name(&p.output)
+    ));
+    if !p.trusted {
+        ui.add_space(6.0);
+        ui.label("The decoder is a command from the pack. Run it only if you trust the pack:");
+        ui.add(egui::Label::new(egui::RichText::new(&p.command).monospace()).wrap());
+        ui.label(
+            egui::RichText::new(
+                "mlog asks again if the command or a file of the pack it names changes.",
+            )
+            .weak(),
+        );
+    }
+    if p.existing {
+        ui.add_space(6.0);
+        ui.label(format!(
+            "{} (or a .partial file) is already there, from an earlier decode.",
+            name(&p.output)
+        ));
+    }
+    ui.add_space(10.0);
+    let decode = |replace: bool| DialogAction::Decode {
+        input: p.input.clone(),
+        output: p.output.clone(),
+        pack: p.pack.clone(),
+        decoder: p.decoder.clone(),
+        trust: !p.trusted,
+        replace,
+    };
+    ui.horizontal(|ui| {
+        let verb = if p.trusted {
+            "Decode"
+        } else {
+            "Trust and Decode"
+        };
+        if p.existing {
+            if p.output.exists() && ui.button("Open the Earlier Text").clicked() {
+                action = Some(DialogAction::OpenExisting(p.output.clone()));
+            }
+            if ui.button(format!("{verb} Again")).clicked() {
+                action = Some(decode(true));
+            }
+        } else if ui.button(verb).clicked() {
+            action = Some(decode(false));
+        }
+        if ui.button("Open as It Is").clicked() {
+            action = Some(DialogAction::OpenAsIs(p.input.clone()));
+        }
+        if ui.button("Cancel").clicked() {
+            action = Some(DialogAction::Cancel);
+        }
+    });
+    action
 }
 
 /// The "open a .gz" question: decompress next to it, elsewhere, or not at all

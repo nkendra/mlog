@@ -203,8 +203,8 @@ indexed; memory stays small.
 
 `[[plugins]]` declare programs that analyze a file through mlog's indexes and report findings,
 each with its `[[plugins.analyzers]]`; `[[tools]]` declare commands run on the current file,
-whose output mlog shows. Both run in the pack's folder, only once the user trusts them. See
-`plugins.md`.
+whose output mlog shows; `[[decoders]]` declare commands that turn a binary format into text.
+All run in the pack's folder, only once the user trusts them. See `plugins.md`.
 
 ## Index files
 
