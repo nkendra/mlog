@@ -12,6 +12,8 @@ use eframe::egui::{
     Align2, Color32, CornerRadius, CursorIcon, Event, EventFilter, FontId, Galley, Id, Key, Pos2,
     Rect, Sense, Stroke, StrokeKind, TextFormat, Ui, Vec2, text::CCursor, text::LayoutJob,
 };
+use mlog_core::highlight::{Highlighters, LineStyle, Rgb};
+use mlog_core::marks::Marks;
 use mlog_core::search::Matcher;
 use mlog_core::view::{KeyCount, Selection, TextPos, Viewport, selection_text};
 
@@ -26,6 +28,38 @@ const SCROLLBAR: f32 = 10.0;
 const MIN_THUMB: f32 = 24.0;
 const GUTTER_PAD: f32 = 8.0;
 const TEXT_PAD: f32 = 6.0;
+/// The colour of marks, in the gutter and the overview bar.
+pub const MARK_COLOR: Color32 = Color32::from_rgb(0x3d, 0x8b, 0xfd);
+
+pub fn color(rgb: Rgb) -> Color32 {
+    Color32::from_rgb(rgb.0, rgb.1, rgb.2)
+}
+
+/// Near-black or near-white, whichever reads better on `bg`.
+pub fn contrast(bg: Rgb) -> Color32 {
+    let luma = 0.299 * f32::from(bg.0) + 0.587 * f32::from(bg.1) + 0.114 * f32::from(bg.2);
+    if luma > 140.0 {
+        Color32::from_rgb(0x14, 0x14, 0x14)
+    } else {
+        Color32::from_rgb(0xee, 0xee, 0xee)
+    }
+}
+
+/// The text colour for a line: the highlighter's, or one that reads on its background, or
+/// the theme's.
+fn line_color(style: Option<LineStyle>, theme: Color32) -> Color32 {
+    match style {
+        Some(LineStyle {
+            foreground: Some(fg),
+            ..
+        }) => color(fg),
+        Some(LineStyle {
+            background: Some(bg),
+            ..
+        }) => contrast(bg),
+        _ => theme,
+    }
+}
 
 /// One row ready to draw.
 #[derive(Clone, Debug)]
@@ -60,10 +94,15 @@ pub struct Highlight {
     pub background: Color32,
 }
 
-/// Decorations for the rows of a view. Later highlights win where they overlap.
+/// Decorations for the rows of a view.
 #[derive(Clone, Default)]
 pub struct Decor {
+    /// Matches to colour within lines. Later highlights win where they overlap.
     pub highlights: Vec<Highlight>,
+    /// Whole-line colours.
+    pub lines: Option<Arc<Highlighters>>,
+    /// Marked lines, shown with a bullet in the gutter.
+    pub marks: Option<Arc<Marks>>,
 }
 
 /// What the user did in a view during one frame, for the owner to act on.
@@ -83,6 +122,10 @@ pub struct ViewResponse {
     pub find_again: Option<bool>,
     /// `*` (true) or `#` (false): find the selected text forward or backward.
     pub find_selection: Option<(String, bool)>,
+    /// Mark or unmark this line (a click on the gutter bullet, or `m`).
+    pub toggle_mark: Option<u64>,
+    /// `]` (true) or `[` (false): go to the next or previous mark.
+    pub goto_mark: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -107,6 +150,8 @@ pub struct LogViewState {
     drag: Option<Drag>,
     /// A line the user asked for that isn't indexed yet. The jump happens when it is.
     pub pending_goto: Option<u64>,
+    /// A row to scroll to the top once it exists, as when a file's position is restored.
+    pub pending_top: Option<u64>,
     /// Ask for keyboard focus on the next frame.
     pub want_focus: bool,
 }
@@ -154,9 +199,11 @@ impl LogViewState {
     }
 }
 
-/// Colours and font for a view.
+/// Font and spacing for a view.
 pub struct ViewStyle {
     pub font: FontId,
+    /// Extra height per row, in points.
+    pub row_padding: f32,
 }
 
 /// Measurements for one frame.
@@ -164,7 +211,10 @@ struct Layout {
     full: Rect,
     row_height: f32,
     char_width: f32,
+    /// The whole gutter, including the mark column.
     gutter: Rect,
+    /// The left part of the gutter, where marks are shown and toggled.
+    mark_col: Rect,
     text: Rect,
     vbar: Rect,
     hbar: Rect,
@@ -212,6 +262,13 @@ pub fn show(
     {
         state.goto_line(line, rows);
     }
+    if let Some(top) = state.pending_top
+        && top < row_count
+    {
+        state.pending_top = None;
+        state.viewport.top = top as f64;
+        state.viewport.clamp();
+    }
     if state.follow {
         state.viewport.to_end();
     }
@@ -246,20 +303,26 @@ pub fn show(
     let first = state.viewport.first_row();
     let fetched = rows.rows(first, state.viewport.rows_to_draw());
     let text_color = ui.visuals().text_color();
+    let styles: Vec<Option<LineStyle>> = fetched
+        .iter()
+        .map(|row| decor.lines.as_ref().and_then(|h| h.style(&row.text)))
+        .collect();
     let window = WindowCols {
         from: (state.h_offset / layout.char_width) as usize,
         cols: (layout.text.width() / layout.char_width).ceil() as usize,
     };
     let galleys: Vec<RowText> = fetched
         .iter()
-        .map(|row| {
+        .zip(&styles)
+        .map(|(row, line_style)| {
+            let color = line_color(*line_style, text_color);
             RowText::layout(
                 ui,
                 &row.text,
                 window,
                 layout.char_width,
                 &style.font,
-                text_color,
+                color,
                 decor,
             )
         })
@@ -308,8 +371,25 @@ pub fn show(
         }
     }
 
+    // A click on the mark column marks or unmarks the line.
+    if response.clicked()
+        && let Some(pos) = response.interact_pointer_pos()
+        && layout.mark_col.contains(pos)
+    {
+        let at = hit(pos, state.viewport.top);
+        if let Some(row) = at
+            .row
+            .checked_sub(first)
+            .and_then(|i| fetched.get(i as usize))
+        {
+            out.toggle_mark = Some(row.line);
+        }
+    }
+
     // Clicks and drags in the text select.
-    let in_text = |pos: Pos2| layout.text.contains(pos) || layout.gutter.contains(pos);
+    let in_text = |pos: Pos2| {
+        (layout.text.contains(pos) || layout.gutter.contains(pos)) && !layout.mark_col.contains(pos)
+    };
     if response.is_pointer_button_down_on()
         && state.drag.is_none()
         && let Some(pos) = ui.input(|i| i.pointer.press_origin())
@@ -394,8 +474,26 @@ pub fn show(
     }
 
     out.cursor_moved = state.cursor != cursor_before;
+    let hover_row = ui
+        .input(|i| i.pointer.hover_pos())
+        .filter(|&p| response.hovered() && layout.mark_col.contains(p))
+        .map(|p| hit(p, state.viewport.top).row);
     paint(
-        ui, state, &layout, rows, &fetched, &galleys, first, has_focus, style, max_h,
+        ui,
+        state,
+        &layout,
+        rows,
+        Painted {
+            rows: &fetched,
+            galleys: &galleys,
+            styles: &styles,
+            first,
+            marks: decor.marks.as_deref(),
+            hover_mark: hover_row,
+            has_focus,
+            max_h,
+        },
+        style,
     );
     out
 }
@@ -591,10 +689,11 @@ fn hit_test(
 fn measure(ui: &Ui, rect: Rect, rows: &dyn RowSource, style: &ViewStyle) -> Layout {
     let (row_height, char_width) =
         ui.fonts_mut(|f| (f.row_height(&style.font), f.glyph_width(&style.font, '0')));
-    let row_height = row_height.ceil() + 2.0;
-    // Gutter wide enough for the largest line number shown.
+    let row_height = row_height.ceil() + style.row_padding;
+    // Gutter wide enough for the largest line number shown, after the mark column.
     let digits = format::digits(rows.last_line().max(1)).max(3) as f32;
-    let gutter_width = digits * char_width + GUTTER_PAD * 2.0;
+    let mark_width = (char_width * 1.6).max(row_height * 0.7).ceil();
+    let gutter_width = mark_width + digits * char_width + GUTTER_PAD;
     let vbar = Rect::from_min_max(
         Pos2::new(rect.right() - SCROLLBAR, rect.top()),
         Pos2::new(rect.right(), rect.bottom() - SCROLLBAR),
@@ -611,11 +710,16 @@ fn measure(ui: &Ui, rect: Rect, rows: &dyn RowSource, style: &ViewStyle) -> Layo
         Pos2::new(gutter.right(), rect.top()),
         Pos2::new(vbar.left(), hbar.top()),
     );
+    let mark_col = Rect::from_min_max(
+        gutter.min,
+        Pos2::new(gutter.left() + mark_width, gutter.bottom()),
+    );
     Layout {
         full: rect,
         row_height,
         char_width,
         gutter,
+        mark_col,
         text,
         vbar,
         hbar,
@@ -724,6 +828,18 @@ fn handle_keys(
                             None => move_to(state, last),
                         },
                         'f' => out.toggle_follow = true,
+                        'm' => {
+                            if let Some(row) = state.cursor
+                                && let Some(r) = rows.rows(row, 1).pop()
+                            {
+                                out.toggle_mark = Some(r.line);
+                            } else {
+                                out.message =
+                                    Some("Click a line first, then press m to mark it".into());
+                            }
+                        }
+                        ']' => out.goto_mark = Some(true),
+                        '[' => out.goto_mark = Some(false),
                         '/' => out.open_quick_find = true,
                         'n' => out.find_again = Some(true),
                         'N' => out.find_again = Some(false),
@@ -843,19 +959,38 @@ fn copy(ui: &Ui, state: &LogViewState, rows: &dyn RowSource) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The visible rows, laid out, for painting.
+struct Painted<'a> {
+    rows: &'a [Row],
+    galleys: &'a [RowText],
+    styles: &'a [Option<LineStyle>],
+    first: u64,
+    marks: Option<&'a Marks>,
+    /// The row under the pointer in the mark column.
+    hover_mark: Option<u64>,
+    has_focus: bool,
+    /// The horizontal scroll range.
+    max_h: f32,
+}
+
 fn paint(
     ui: &Ui,
     state: &LogViewState,
     layout: &Layout,
     rows: &dyn RowSource,
-    fetched: &[Row],
-    galleys: &[RowText],
-    first: u64,
-    has_focus: bool,
+    painted: Painted<'_>,
     style: &ViewStyle,
-    max_h: f32,
 ) {
+    let Painted {
+        rows: fetched,
+        galleys,
+        styles,
+        first,
+        marks,
+        hover_mark,
+        has_focus,
+        max_h,
+    } = painted;
     let visuals = ui.visuals();
     let painter = ui.painter();
     let full = layout.gutter.union(layout.text);
@@ -881,6 +1016,9 @@ fn paint(
             Pos2::new(layout.text.left(), y),
             Vec2::new(layout.text.width(), layout.row_height),
         );
+        if let Some(bg) = styles.get(i).copied().flatten().and_then(|s| s.background) {
+            text_painter.rect_filled(row_rect, CornerRadius::ZERO, color(bg));
+        }
         if state.cursor == Some(row_index) {
             text_painter.rect_filled(row_rect, CornerRadius::ZERO, cursor_fill);
         }
@@ -931,6 +1069,18 @@ fn paint(
             style.font.clone(),
             number_color,
         );
+        // Mark bullet: solid when marked, faint under the pointer to show it can be clicked.
+        let marked = marks.is_some_and(|m| m.contains(row.line));
+        if marked || hover_mark == Some(row_index) {
+            let center = Pos2::new(layout.mark_col.center().x, y + layout.row_height / 2.0);
+            let radius = (layout.row_height * 0.27).min(layout.mark_col.width() * 0.35);
+            let fill = if marked {
+                MARK_COLOR
+            } else {
+                MARK_COLOR.gamma_multiply(0.35)
+            };
+            gutter_painter.circle_filled(center, radius, fill);
+        }
     }
 
     if rows.row_count() == 0 {

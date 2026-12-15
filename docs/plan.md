@@ -15,7 +15,7 @@ and the internal packs repo happens alongside the milestone that needs it.
 | **M1 Big-file engine** | Done | M | Source: positional reads, block cache, change polling. Sparse `RecordIndex` with the newline scanner, incremental growth, truncation and rotation detection. UTF-8 and Latin-1. gzip v1. CLI `mlog index` and `mlog lines`. Property tests. Benchmarks. | Warm indexing runs at 5 GiB/s or more. Engine memory (index plus caches) for a 10 GB, 100M-line file stays under 100 MB. A random line fetched warm takes under 1 ms. A 2 GB `.gz` is readable while it decompresses. |
 | **M2 Main view** ★ | Done; review pending | M | `LogView` scroller. Line numbers. Horizontal scroll and long-line truncation. Keyboard navigation (arrows, PgUp/PgDn, Home/End, `j`/`k`/`g`/`G` with counts). Selection and copy. Open via dialog, CLI or drag-and-drop. Status bar with indexing progress. Follow mode. | A 10 GB file shows its first screen in under 200 ms and scrolls smoothly. Jump to line is instant. `tail -f` keeps up with a writer. **User review.** |
 | **M3 Search and filtered view v1** ★ | Done; review pending | L | `grep-searcher` spike, then the engine. Modes and options. Background, parallel, progressive, cancellable search. Filtered view with click-to-jump. In-line highlighting. Overview bar. Quick Find. Auto-refresh. Inline regex errors. Search history. | A literal search over 10 GB runs at close to `rg` speed. The UI keeps its frame rate. A new search cancels the old one in about 50 ms. **The view review sets the M5 backlog.** |
-| **M4 glogg parity, v0.1** | | L | Highlighters. Marks. Tabs. Recent files with positions. Settings (font, theme, density). Session restore. Encoding picker. macOS release build. | Used daily instead of glogg. Tag `v0.1.0`. |
+| **M4 glogg parity, v0.1** | Done; tag after daily use | L | Highlighters. Marks. Tabs. Recent files with positions. Settings (font, theme, density). Session restore. Encoding picker. macOS release build. | Used daily instead of glogg. Tag `v0.1.0`. |
 | **M5 View iteration** ★ | Ongoing | — | From the M3 feedback. Likely: filter stack, context lines, timestamps (go-to-time, histogram), multiple filtered views. | Agreed per iteration. |
 | **M6 XML objects and 3GPP pack** ★ | | L | Generic XML object index driven by pack rules, saved to the cache. Breadcrumb. Path search, plus class and attribute queries. Object tree. References. Detail pane. Pack discovery v1 (`[packs] paths`, `MLOG_PACK_PATH`, schema v1, `extends`, Packs settings page, `mlog packs list`, `check`, `add`, `update` and `init`, `docs/packs.md`). Create `nkendra/mlog-3gpp` with the bulk CM pack and fictional test files. | On a 20 GB bulk CM export, finding an object by DN pattern and jumping to it takes seconds. The breadcrumb shows the DN at the cursor. References are clickable. **User tests with real files.** |
 | **M7 Claude via MCP** ★ | | M | Query layer, including object tools and check results. Error templates. JSONL and object-class profiles. Redaction. Findings store and audit log. `mlog mcp` and the GUI endpoint. Findings panel. Public Claude Code plugin and generic skills. `mlog setup claude`. Off by default; `team.toml`. | Set up in three steps or fewer. Triage and "review these cells for inconsistent settings" both produce findings in mlog. **User reviews usefulness.** |
@@ -110,6 +110,30 @@ Notes:
   indexing reads the file again from disk (17 s plus 18 s for 56.6 GiB). Searching the chunks the
   indexer has just read would make the first search nearly free.
 
+**2026-12-14, M4 done, pending the user's daily use and the `v0.1.0` tag.** Notes:
+
+- **Highlighters:** ordered rules with a pattern (regex, wildcard or fixed), ignore case, and
+  a text colour, a background colour or both. The first rule that matches decides a line's
+  colours. Edited in a non-modal window (View > Highlighters…), with Up and Down to reorder
+  (drag-and-drop later), applied as you type, and saved.
+- **Marks:** click the left edge of the gutter or press `m`. `]` and `[` go to the next and
+  previous mark. Marked lines show in the filtered view with or without a search, and in blue
+  in the overview bar. They're kept per file. They're cleared if the file is truncated or
+  replaced, since they were about the old content.
+- **Recent files and session restore:** File > Open Recent lists the last 15 files. Reopening
+  one brings back its position, cursor, follow, marks, search and encoding. Started without
+  files, mlog reopens the tabs from last time; this can be turned off in Settings.
+- **Settings** (Cmd+,): font (built-in, a system monospace font, or a font file), size, theme
+  (system, light, dark) and density (comfortable, compact).
+- **Encoding:** View > Encoding switches between automatic, UTF-8 and Latin-1 at once, with no
+  new index.
+- **Release build:** `scripts/macos-app.sh [--install]`. There's no icon yet, and no "Open
+  With" from Finder, because winit doesn't pass the open-file events on.
+- **Fixed along the way:** a manual reload (Cmd+R) didn't restart the search, which kept
+  showing the old results.
+- **Not done:** drag-and-drop reordering of highlighters, pack-supplied highlighter presets
+  (M6), and a CJK fallback-font check (a risk noted in M2, still open).
+
 ## Risks
 
 | Risk | Mitigation |
@@ -128,9 +152,10 @@ Notes:
 
 ## Future decisions
 
-- **Before M4's release build:** how teammates install mlog. Builds from source run as they are.
-  A downloaded binary needs Developer ID signing and notarization (an Apple Developer account),
-  or Gatekeeper blocks it.
+- **How teammates install mlog.** `scripts/macos-app.sh` builds an ad-hoc-signed `mlog.app`,
+  which runs on the machine that built it. A copy sent to someone else needs right-click > Open
+  the first time. Builds from source run as they are. A downloaded binary that opens without
+  that step needs Developer ID signing and notarization (an Apple Developer account).
 - **M11:** whether to build the in-app assistant.
 - **After M9:** whether a DuckDB plugin is feasible and worth it.
 - **Later:** when to support Linux and Windows.

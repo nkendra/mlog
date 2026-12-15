@@ -7,9 +7,11 @@
 
 mod app;
 mod cli;
+mod config;
 mod format;
 mod log_view;
 mod search_ui;
+mod settings_ui;
 mod tab;
 #[cfg(test)]
 mod ui_tests;
@@ -61,6 +63,12 @@ fn run_gui(files: Vec<PathBuf>) -> eframe::Result {
     eframe::run_native(
         "mlog",
         options,
-        Box::new(|cc| Ok(Box::new(app::MlogApp::new(&cc.egui_ctx, files)))),
+        Box::new(|cc| {
+            Ok(Box::new(app::MlogApp::new(
+                &cc.egui_ctx,
+                files,
+                config::Store::default_location(),
+            )))
+        }),
     )
 }

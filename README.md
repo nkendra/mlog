@@ -3,10 +3,10 @@
 A fast log file explorer for very large files: a modern successor to
 [glogg](https://github.com/nickbnf/glogg).
 
-> **Status: pre-alpha.** The big-file engine (M1), the main view (M2) and search (M3) work:
-> mlog opens multi-GB files at once, indexes them at disk or page-cache speed, scrolls and jumps
-> anywhere instantly, follows growing files, and searches them in parallel with results shown
-> as they arrive. See [docs/plan.md](docs/plan.md)
+> **Status: pre-alpha, close to glogg parity.** mlog opens multi-GB files at once, indexes them
+> at disk or page-cache speed, scrolls and jumps anywhere instantly, follows growing files, and
+> searches them in parallel with results shown as they arrive. Highlighters, marks, recent
+> files with their positions, session restore, settings and an encoding picker are in (M4). See [docs/plan.md](docs/plan.md)
 > for progress and [docs/benchmarks.md](docs/benchmarks.md) for numbers.
 
 ## Why
@@ -52,8 +52,13 @@ cargo run -p mlog
 cargo test --workspace
 ```
 
-Open files with `mlog FILE...`, File > Open (Cmd+O), or by dropping them on the window.
-Keys in the view:
+On macOS, `scripts/macos-app.sh --install` builds `mlog.app` and copies it to
+`~/Applications`.
+
+Open files with `mlog FILE...`, File > Open (Cmd+O), File > Open Recent, or by dropping them on
+the window. Started with no files, mlog reopens the ones open last time, where you left them.
+Settings and remembered state live in `~/Library/Application Support/mlog` on macOS
+(`MLOG_CONFIG_DIR` overrides it). Keys in the view:
 
 | Keys | Action |
 |---|---|
@@ -66,6 +71,9 @@ Keys in the view:
 | Cmd+F, then Enter | Search: matching lines fill the filtered view below |
 | `/`, then Enter or Shift+Enter | Quick Find forward or backward, without filtering |
 | `n`/`N`, `*`/`#` | Find again; find the selected text forward or backward |
+| `m`, or click left of a line number | Mark or unmark the line; marked lines join the filtered view |
+| `]`/`[` | Next and previous mark |
+| Cmd+, | Settings: font, size, theme, density |
 | Cmd+C | Copy the selection, or the current line |
 | Cmd+R, Cmd+W | Reload, close |
 

@@ -205,8 +205,20 @@ Dependencies point one way: `mlog` → `mlog-ai` → `mlog-core`. Nothing depend
     groups and counts.
 - **`timestamps`:** sniff common formats, or take one from a pack. Used for go-to-time (binary
   search, assuming roughly monotonic times) and time-bucketed counts.
-- **`marks`, `highlighters`, `sessions`, `settings`.** Highlighters are ordered rules, and the
-  first match wins. Settings are TOML in the platform config directory (`directories` crate).
+- **`marks`, `highlight`, `settings`** (M4):
+  - `Marks` is a set of line numbers. `Filtered` merges marks with a search's `MatchSet` for
+    the filtered view, each line once, with `nth` and `rank` like a `LineSet`.
+  - Highlighters are ordered rules (pattern, mode, case, text and background colours), and
+    the first one that matches a line decides its colours. They match the decoded text.
+  - `settings.toml` holds the user's choices (font, size, theme, density, highlighters).
+    `state.toml` holds what mlog remembers by itself: open tabs, the 30 most recent files with
+    their position, cursor, follow, marks, search and encoding, and the search history. Both
+    are written through a temporary file and a rename. The app picks the folders with the
+    `directories` crate (`~/Library/Application Support/mlog` on macOS); `MLOG_CONFIG_DIR`
+    overrides both. A remembered position or set of marks is dropped if the file is now shorter
+    than it was, since it probably holds other content.
+  - The encoding can be changed on an open file without a new index: line ends are found the
+    same way in UTF-8 and Latin-1, so only decoding changes.
 - **`checks`:**
   - built in: references to missing objects, duplicate paths, XML errors;
   - declared in packs: allowed parent classes, values and ranges, required attributes,
@@ -246,6 +258,15 @@ through a `Notifier` callback (`Box<dyn Fn() + Send + Sync>`), which the GUI wir
   rows.
 - **View logic in the engine.** `mlog_core::view` holds the scroll position, vi-style counts
   and selections, so they are unit-tested without a GUI.
+- **Decorations.** Each frame a view gets a `Decor`: whole-line highlighter colours, marks for
+  the gutter, and the search and Quick Find matches to colour within lines. A highlighter with a
+  background and no text colour gets near-black or near-white text, whichever reads better.
+  The gutter's left edge holds the mark bullets: click there, or press `m`, to mark a line.
+- **Appearance.** Theme (system, light or dark), density (row spacing and widget padding) and
+  the monospace font are applied to the egui context when they change. A font file is checked
+  with `skrifa` before egui sees it, because egui panics on a font it can't parse.
+- **Saving.** Settings are saved a second after they stop changing. State is saved every 5
+  seconds if it changed, when the window is asked to close, and when the app is dropped.
 
 ## 7. Tables: CSV and TSV (M9)
 

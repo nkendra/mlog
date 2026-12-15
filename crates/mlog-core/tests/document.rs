@@ -162,3 +162,33 @@ fn long_lines_are_cut_and_latin1_decodes() {
     assert!(lines[0].truncated);
     assert_eq!(lines[1].text, "x");
 }
+
+#[test]
+fn the_encoding_can_be_chosen_and_survives_a_reload() {
+    use mlog_core::decode::Encoding;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.log");
+    std::fs::write(&path, b"caf\xe9\n").unwrap();
+    let doc = Document::open(
+        &path,
+        DocumentOptions {
+            encoding: Some(Encoding::Utf8),
+            ..options()
+        },
+        counting_notifier().0,
+    )
+    .unwrap();
+    wait_for("index", || doc.snapshot().line_count() == 1);
+    assert_eq!(doc.snapshot().detected.encoding, Encoding::Latin1);
+    assert_eq!(texts(&doc, 0, 1), ["caf\u{fffd}"]);
+    doc.set_encoding(None);
+    assert_eq!(texts(&doc, 0, 1), ["caf\u{e9}"]);
+    doc.set_encoding(Some(Encoding::Utf8));
+    // A rewrite reloads the file; the choice stays.
+    std::fs::write(&path, b"x\xe9\n").unwrap();
+    wait_for("reload", || {
+        doc.snapshot().generation == 1 && doc.snapshot().line_count() == 1
+    });
+    assert_eq!(doc.snapshot().forced_encoding(), Some(Encoding::Utf8));
+    assert_eq!(texts(&doc, 0, 1), ["x\u{fffd}"]);
+}

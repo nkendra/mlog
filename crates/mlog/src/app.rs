@@ -2,17 +2,23 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Id, Key, KeyboardShortcut, Layout, Modifiers, RichText,
     Ui, Vec2,
 };
+use mlog_core::decode::Encoding;
 use mlog_core::document::Notifier;
 use mlog_core::gzip;
+use mlog_core::highlight::{Highlighters, Rule};
+use mlog_core::settings::{AppState, Settings};
 
+use crate::config::Store;
 use crate::format;
 use crate::log_view::{self, Decor, Highlight, RowSource, ViewStyle};
 use crate::search_ui;
+use crate::settings_ui::{self, Applied};
 use crate::tab::Tab;
 
 const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
@@ -20,6 +26,11 @@ const CLOSE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::W
 const RELOAD: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::R);
 const GOTO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::L);
 const SEARCH: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
+const SETTINGS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
+/// How often remembered state is saved while running (it is also saved on exit).
+const STATE_SAVE_EVERY: Duration = Duration::from_secs(5);
+/// Recent files shown in the menu.
+const RECENT_IN_MENU: usize = 15;
 const NEXT_TAB: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::CloseBracket);
 const PREV_TAB: KeyboardShortcut =
@@ -31,8 +42,21 @@ pub struct MlogApp {
     style: ViewStyle,
     notifier: Notifier,
     dialog: Option<Dialog>,
-    /// Earlier searches, most recent first.
-    history: Vec<String>,
+    store: Store,
+    settings: Settings,
+    /// The settings as last saved, to save only changes.
+    saved_settings: Settings,
+    settings_changed: Option<Instant>,
+    applied: Option<Applied>,
+    /// Recent files and search history, plus the open tabs once saved.
+    state: AppState,
+    saved_state: AppState,
+    state_saved: Instant,
+    highlighters: Arc<Highlighters>,
+    /// The rules `highlighters` was compiled from.
+    compiled_rules: Vec<Rule>,
+    settings_open: bool,
+    highlighters_open: bool,
 }
 
 /// At most one dialog is open at a time.
@@ -50,36 +74,78 @@ struct GzipPrompt {
 }
 
 impl MlogApp {
-    pub fn new(ctx: &egui::Context, files: Vec<PathBuf>) -> Self {
+    /// Starts the app. With no files, reopens the ones open last time if the settings say so.
+    pub fn new(ctx: &egui::Context, files: Vec<PathBuf>, store: Store) -> Self {
         let repaint = ctx.clone();
+        let (settings, problem) = store.load_settings();
+        let state = store.load_state();
         let mut app = MlogApp {
             tabs: Vec::new(),
             active: 0,
-            style: ViewStyle {
-                font: FontId::monospace(13.0),
-            },
+            style: settings_ui::view_style(&settings),
             notifier: Arc::new(move || repaint.request_repaint()),
             dialog: None,
-            history: Vec::new(),
+            store,
+            saved_settings: settings.clone(),
+            highlighters: Arc::new(Highlighters::new(&settings.highlighters)),
+            compiled_rules: settings.highlighters.clone(),
+            settings,
+            settings_changed: None,
+            applied: None,
+            saved_state: state.clone(),
+            state,
+            state_saved: Instant::now(),
+            settings_open: false,
+            highlighters_open: false,
         };
-        for file in files {
-            app.open(&file);
+        if let Some(problem) = settings_ui::apply(ctx, &app.settings, &mut app.applied) {
+            app.error(problem);
+        }
+        if files.is_empty() && app.settings.reopen_files {
+            let open: Vec<PathBuf> = app.state.open.clone();
+            let active = app.state.active;
+            for path in open.iter().filter(|p| p.is_file()) {
+                app.open(path);
+            }
+            if let Some(i) = open
+                .get(active)
+                .and_then(|p| app.tabs.iter().position(|t| &t.path == p))
+            {
+                app.active = i;
+            }
+        } else {
+            for file in files {
+                app.open(&file);
+            }
+        }
+        if let Some(problem) = problem {
+            app.error(problem);
         }
         app
     }
 
-    /// Opens a file in a new tab, or asks first if it is gzip-compressed.
+    /// Opens a file in a new tab, or asks first if it is gzip-compressed. A file opened before
+    /// comes back where it was left.
     pub fn open(&mut self, path: &Path) {
         if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
             self.active = i;
             return;
         }
+        let remembered = self.state.recall(path).cloned();
         match gzip::is_gzip(path) {
             Ok(true) => self.ask_gzip(path, &gzip::default_output(path)),
-            Ok(false) => match Tab::open(path, self.notifier.clone()) {
-                Ok(tab) => self.add_tab(tab),
-                Err(err) => self.error(format!("Can't open {}: {}", path.display(), err)),
-            },
+            Ok(false) => {
+                let encoding = remembered.as_ref().and_then(|r| r.encoding);
+                match Tab::open(path, self.notifier.clone(), encoding) {
+                    Ok(mut tab) => {
+                        if let Some(state) = &remembered {
+                            tab.restore(state);
+                        }
+                        self.add_tab(tab);
+                    }
+                    Err(err) => self.error(format!("Can't open {}: {}", path.display(), err)),
+                }
+            }
             Err(err) => self.error(format!("Can't open {}: {}", path.display(), err)),
         }
     }
@@ -97,6 +163,71 @@ impl MlogApp {
     #[cfg(test)]
     pub fn has_dialog(&self) -> bool {
         self.dialog.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn settings_mut(&mut self) -> &mut Settings {
+        &mut self.settings
+    }
+
+    #[cfg(test)]
+    pub fn state(&self) -> &AppState {
+        &self.state
+    }
+
+    #[cfg(test)]
+    pub fn open_windows(&mut self, settings: bool, highlighters: bool) {
+        self.settings_open = settings;
+        self.highlighters_open = highlighters;
+    }
+
+    /// The state to remember now: recent files (open ones first, the active one most
+    /// recent), open tabs and search history.
+    fn current_state(&self) -> AppState {
+        let mut state = self.state.clone();
+        for (i, tab) in self.tabs.iter().enumerate().rev() {
+            if i != self.active {
+                state.remember(tab.file_state());
+            }
+        }
+        if let Some(tab) = self.tabs.get(self.active) {
+            state.remember(tab.file_state());
+        }
+        state.open = self.tabs.iter().map(|t| t.path.clone()).collect();
+        state.active = self.active;
+        state
+    }
+
+    /// Saves remembered state if it changed.
+    pub fn save_state(&mut self) {
+        let state = self.current_state();
+        self.state_saved = Instant::now();
+        if state != self.saved_state {
+            if let Err(err) = self.store.save_state(&state)
+                && let Some(tab) = self.tabs.get_mut(self.active)
+            {
+                tab.set_message(err);
+            }
+            self.saved_state = state.clone();
+        }
+        self.state = state;
+    }
+
+    /// Saves the settings if they changed, at most once a second while they keep changing
+    /// (as while dragging a colour), or at once with `now`.
+    fn save_settings(&mut self, now: bool) {
+        if self.settings == self.saved_settings {
+            self.settings_changed = None;
+            return;
+        }
+        let since = *self.settings_changed.get_or_insert_with(Instant::now);
+        if now || since.elapsed() >= Duration::from_secs(1) {
+            if let Err(err) = self.store.save_settings(&self.settings) {
+                self.error(err);
+            }
+            self.saved_settings = self.settings.clone();
+            self.settings_changed = None;
+        }
     }
 
     fn add_tab(&mut self, tab: Tab) {
@@ -131,6 +262,7 @@ impl MlogApp {
 
     fn close_tab(&mut self, i: usize) {
         if i < self.tabs.len() {
+            self.state.remember(self.tabs[i].file_state());
             self.tabs.remove(i);
             if self.active >= self.tabs.len() {
                 self.active = self.tabs.len().saturating_sub(1);
@@ -157,6 +289,9 @@ impl MlogApp {
             && let Some(tab) = self.active_tab()
         {
             tab.search.focus = true;
+        }
+        if ui.input_mut(|i| i.consume_shortcut(&SETTINGS)) {
+            self.settings_open = !self.settings_open;
         }
         if ui.input_mut(|i| i.consume_shortcut(&GOTO)) && !self.tabs.is_empty() {
             self.dialog = Some(Dialog::GotoLine {
@@ -197,65 +332,195 @@ impl MlogApp {
 
     fn menu_bar(&mut self, ui: &mut Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
-                if ui
-                    .add(egui::Button::new("Open…").shortcut_text(ui.ctx().format_shortcut(&OPEN)))
-                    .clicked()
-                {
-                    self.open_dialog();
-                }
-                let has_tab = !self.tabs.is_empty();
-                if ui
-                    .add_enabled(
-                        has_tab,
-                        egui::Button::new("Reload")
-                            .shortcut_text(ui.ctx().format_shortcut(&RELOAD)),
-                    )
-                    .clicked()
-                {
-                    self.reload();
-                }
-                if ui
-                    .add_enabled(
-                        has_tab,
-                        egui::Button::new("Close").shortcut_text(ui.ctx().format_shortcut(&CLOSE)),
-                    )
-                    .clicked()
-                {
-                    self.close_tab(self.active);
+            ui.menu_button("File", |ui| self.file_menu(ui));
+            ui.menu_button("View", |ui| self.view_menu(ui));
+            ui.menu_button("Marks", |ui| self.marks_menu(ui));
+        });
+    }
+
+    fn file_menu(&mut self, ui: &mut Ui) {
+        if ui
+            .add(egui::Button::new("Open…").shortcut_text(ui.ctx().format_shortcut(&OPEN)))
+            .clicked()
+        {
+            self.open_dialog();
+        }
+        let mut open = None;
+        let mut clear = false;
+        ui.add_enabled_ui(!self.state.recent.is_empty(), |ui| {
+            ui.menu_button("Open Recent", |ui| {
+                for file in self.state.recent.iter().take(RECENT_IN_MENU) {
+                    let name = file
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| file.path.display().to_string());
+                    let folder = file
+                        .path
+                        .parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    if ui
+                        .add(egui::Button::new(name).shortcut_text(folder))
+                        .on_hover_text(file.path.display().to_string())
+                        .clicked()
+                    {
+                        open = Some(file.path.clone());
+                    }
                 }
                 ui.separator();
-                if ui.button("Quit").clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            });
-            ui.menu_button("View", |ui| {
-                let has_tab = !self.tabs.is_empty();
-                let following = self.tabs.get(self.active).is_some_and(|t| t.main.follow);
-                if ui
-                    .add_enabled(
-                        has_tab,
-                        egui::Button::selectable(following, "Follow").shortcut_text("F"),
-                    )
-                    .clicked()
-                {
-                    self.toggle_follow();
-                }
-                if ui
-                    .add_enabled(
-                        has_tab,
-                        egui::Button::new("Go to Line…")
-                            .shortcut_text(ui.ctx().format_shortcut(&GOTO)),
-                    )
-                    .clicked()
-                {
-                    self.dialog = Some(Dialog::GotoLine {
-                        text: String::new(),
-                        focus: true,
-                    });
+                if ui.button("Clear Menu").clicked() {
+                    clear = true;
                 }
             });
         });
+        if let Some(path) = open {
+            self.open(&path);
+        }
+        if clear {
+            let open: Vec<PathBuf> = self.tabs.iter().map(|t| t.path.clone()).collect();
+            self.state.recent.retain(|f| open.contains(&f.path));
+        }
+        let has_tab = !self.tabs.is_empty();
+        if ui
+            .add_enabled(
+                has_tab,
+                egui::Button::new("Reload").shortcut_text(ui.ctx().format_shortcut(&RELOAD)),
+            )
+            .clicked()
+        {
+            self.reload();
+        }
+        if ui
+            .add_enabled(
+                has_tab,
+                egui::Button::new("Close").shortcut_text(ui.ctx().format_shortcut(&CLOSE)),
+            )
+            .clicked()
+        {
+            self.close_tab(self.active);
+        }
+        ui.separator();
+        if ui
+            .add(egui::Button::new("Settings…").shortcut_text(ui.ctx().format_shortcut(&SETTINGS)))
+            .clicked()
+        {
+            self.settings_open = true;
+        }
+        ui.separator();
+        if ui.button("Quit").clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn view_menu(&mut self, ui: &mut Ui) {
+        let has_tab = !self.tabs.is_empty();
+        let following = self.tabs.get(self.active).is_some_and(|t| t.main.follow);
+        if ui
+            .add_enabled(
+                has_tab,
+                egui::Button::selectable(following, "Follow").shortcut_text("F"),
+            )
+            .clicked()
+        {
+            self.toggle_follow();
+        }
+        if ui
+            .add_enabled(
+                has_tab,
+                egui::Button::new("Go to Line…").shortcut_text(ui.ctx().format_shortcut(&GOTO)),
+            )
+            .clicked()
+        {
+            self.dialog = Some(Dialog::GotoLine {
+                text: String::new(),
+                focus: true,
+            });
+        }
+        ui.separator();
+        if ui.button("Highlighters…").clicked() {
+            self.highlighters_open = true;
+        }
+        ui.add_enabled_ui(has_tab, |ui| {
+            ui.menu_button("Encoding", |ui| {
+                let Some(tab) = self.tabs.get_mut(self.active) else {
+                    return;
+                };
+                let detected = tab
+                    .doc
+                    .as_ref()
+                    .map(|d| d.snapshot().detected.encoding.name())
+                    .unwrap_or("UTF-8");
+                let mut choice = None;
+                if ui
+                    .add(egui::Button::selectable(
+                        tab.encoding.is_none(),
+                        format!("Automatic ({detected})"),
+                    ))
+                    .clicked()
+                {
+                    choice = Some(None);
+                }
+                for encoding in Encoding::CHOICES {
+                    if ui
+                        .add(egui::Button::selectable(
+                            tab.encoding == Some(encoding),
+                            encoding.name(),
+                        ))
+                        .clicked()
+                    {
+                        choice = Some(Some(encoding));
+                    }
+                }
+                if let Some(choice) = choice {
+                    tab.set_encoding(choice);
+                    ui.close();
+                }
+            });
+        });
+    }
+
+    fn marks_menu(&mut self, ui: &mut Ui) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            ui.label(RichText::new("Open a file first").weak());
+            return;
+        };
+        let cursor_line = tab.main.cursor;
+        if ui
+            .add_enabled(
+                cursor_line.is_some(),
+                egui::Button::new("Mark or Unmark Line").shortcut_text("M"),
+            )
+            .clicked()
+            && let Some(line) = cursor_line
+        {
+            tab.toggle_mark(line);
+        }
+        let has_marks = !tab.marks.is_empty();
+        if ui
+            .add_enabled(has_marks, egui::Button::new("Next Mark").shortcut_text("]"))
+            .clicked()
+        {
+            tab.goto_mark(true);
+            tab.main.want_focus = true;
+        }
+        if ui
+            .add_enabled(
+                has_marks,
+                egui::Button::new("Previous Mark").shortcut_text("["),
+            )
+            .clicked()
+        {
+            tab.goto_mark(false);
+            tab.main.want_focus = true;
+        }
+        ui.separator();
+        if ui
+            .add_enabled(has_marks, egui::Button::new("Clear Marks"))
+            .clicked()
+        {
+            tab.clear_marks();
+        }
     }
 
     fn tab_bar(&mut self, ui: &mut Ui) {
@@ -420,11 +685,12 @@ impl MlogApp {
                 }
             }
             Some(DialogAction::Decompress { gz, output }) => self.start_gunzip(&gz, &output),
-            Some(DialogAction::OpenExisting(path)) => match Tab::open(&path, self.notifier.clone())
-            {
-                Ok(tab) => self.add_tab(tab),
-                Err(err) => self.error(format!("Can't open {}: {}", path.display(), err)),
-            },
+            Some(DialogAction::OpenExisting(path)) => {
+                match Tab::open(&path, self.notifier.clone(), None) {
+                    Ok(tab) => self.add_tab(tab),
+                    Err(err) => self.error(format!("Can't open {}: {}", path.display(), err)),
+                }
+            }
             Some(DialogAction::Replace { gz, output, remove }) => {
                 for path in &remove {
                     if let Err(err) = std::fs::remove_file(path)
@@ -659,7 +925,8 @@ impl MlogApp {
             active,
             style,
             notifier,
-            history,
+            state,
+            highlighters,
             ..
         } = self;
         let active = *active;
@@ -667,7 +934,7 @@ impl MlogApp {
         let Some(tab) = tabs.get_mut(active) else {
             return requests;
         };
-        let decor = decor_for(tab);
+        let decor = decor_for(tab, highlighters);
 
         egui::Panel::bottom("filtered")
             .resizable(true)
@@ -676,12 +943,12 @@ impl MlogApp {
             .show(ui, |ui| {
                 ui.add_space(4.0);
                 let file_len = tab.file_len();
-                let bar = search_ui::search_bar(ui, &mut tab.search, history, file_len);
+                let bar = search_ui::search_bar(ui, &mut tab.search, &state.history, file_len);
                 if bar.run {
                     if tab.search.text.is_empty() {
                         tab.search.clear();
-                    } else {
-                        tab.search.run(notifier.clone(), history);
+                    } else if tab.search.run(notifier.clone()) {
+                        state.add_search(&tab.search.text);
                         tab.filtered.reset();
                     }
                 }
@@ -714,14 +981,21 @@ impl MlogApp {
                         if let Some(message) = response.message {
                             tab.set_message(message);
                         }
+                        if let Some(line) = response.toggle_mark {
+                            tab.toggle_mark(line);
+                        }
+                        if let Some(forward) = response.goto_mark {
+                            tab.goto_mark(forward);
+                        }
                         requests.open_goto |= response.open_goto;
                     }
                     None => {
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new(
-                                "Matching lines appear here. Type a pattern above and press \
-                                 Enter. Press / in the main view to find text without filtering.",
+                                "Matching and marked lines appear here. Type a pattern above and \
+                                 press Enter. Press / in the main view to find text without \
+                                 filtering, and m to mark the current line.",
                             )
                             .weak(),
                         );
@@ -761,6 +1035,7 @@ impl MlogApp {
                     overview_rect,
                     rows.row_count(),
                     results.as_ref(),
+                    &tab.marks,
                     &tab.main.viewport,
                 ) {
                     tab.main.viewport.center_on(line);
@@ -799,14 +1074,25 @@ impl MlogApp {
                 if let Some((text, forward)) = response.find_selection {
                     tab.find_text(text, forward);
                 }
+                if let Some(line) = response.toggle_mark {
+                    tab.toggle_mark(line);
+                }
+                if let Some(forward) = response.goto_mark {
+                    tab.goto_mark(forward);
+                }
             });
         requests
     }
 }
 
-/// Highlights for a tab's views: search matches, then Quick Find matches on top.
-fn decor_for(tab: &Tab) -> Decor {
-    let mut decor = Decor::default();
+/// Decorations for a tab's views: line colours, marks, then search matches, then Quick Find
+/// matches on top.
+fn decor_for(tab: &Tab, highlighters: &Arc<Highlighters>) -> Decor {
+    let mut decor = Decor {
+        lines: (!highlighters.is_empty()).then(|| highlighters.clone()),
+        marks: Some(tab.marks.clone()),
+        ..Decor::default()
+    };
     if let Some(matcher) = tab.search.matcher() {
         decor.highlights.push(Highlight {
             matcher,
@@ -842,6 +1128,28 @@ impl eframe::App for MlogApp {
                 .request_repaint_after(std::time::Duration::from_millis(250));
         }
 
+        // Settings: apply what changed, recompile highlighters, save.
+        if let Some(problem) = settings_ui::apply(ui.ctx(), &self.settings, &mut self.applied) {
+            self.settings.font_file = None;
+            self.error(problem);
+        }
+        self.style = settings_ui::view_style(&self.settings);
+        if self.settings.highlighters != self.compiled_rules {
+            self.compiled_rules = self.settings.highlighters.clone();
+            self.highlighters = Arc::new(Highlighters::new(&self.compiled_rules));
+        }
+        self.save_settings(false);
+        if self.settings_changed.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(1100));
+        }
+        let closing = ui.input(|i| i.viewport().close_requested());
+        if closing || self.state_saved.elapsed() >= STATE_SAVE_EVERY {
+            self.save_state();
+            if closing {
+                self.save_settings(true);
+            }
+        }
+
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         if !self.tabs.is_empty() {
             egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
@@ -865,6 +1173,47 @@ impl eframe::App for MlogApp {
         }
         self.drag_and_drop(ui);
         let ctx = ui.ctx().clone();
+        self.windows(&ctx);
         self.dialogs(&ctx);
+    }
+}
+
+impl MlogApp {
+    /// The non-modal windows: Settings and Highlighters.
+    fn windows(&mut self, ctx: &egui::Context) {
+        if self.settings_open {
+            let saved_in = self.store.settings.clone();
+            let response = settings_ui::settings_window(
+                ctx,
+                &mut self.settings_open,
+                &mut self.settings,
+                saved_in.as_deref(),
+            );
+            if response.pick_font_file
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_title("Choose a monospace font")
+                    .add_filter("Fonts", &["ttf", "otf", "ttc"])
+                    .pick_file()
+            {
+                match settings_ui::read_font(&path) {
+                    Ok(_) => self.settings.font_file = Some(path),
+                    Err(err) => self.error(err),
+                }
+            }
+        }
+        if self.highlighters_open {
+            settings_ui::highlighters_window(
+                ctx,
+                &mut self.highlighters_open,
+                &mut self.settings.highlighters,
+            );
+        }
+    }
+}
+
+impl Drop for MlogApp {
+    fn drop(&mut self) {
+        self.save_state();
+        self.save_settings(true);
     }
 }

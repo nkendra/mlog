@@ -5,8 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mlog_core::decode::Encoding;
 use mlog_core::document::{Document, DocumentOptions, FileEvent, Notifier, Snapshot};
 use mlog_core::gzip::{self, JobEvent, Outcome};
+use mlog_core::marks::{Filtered, Marks};
+use mlog_core::settings::FileState;
 
 use crate::format;
 use crate::log_view::{LogViewState, MAX_LAYOUT_BYTES, Row, RowSource};
@@ -23,6 +26,9 @@ pub struct Tab {
     pub filtered: LogViewState,
     pub search: SearchState,
     pub quick: QuickFind,
+    pub marks: Arc<Marks>,
+    /// The encoding the user chose, if any.
+    pub encoding: Option<Encoding>,
     /// The snapshot generation the views were set up for. A reload starts a new one.
     generation: u64,
     pub gunzip: Option<Gunzip>,
@@ -47,9 +53,15 @@ pub enum GunzipState {
 }
 
 impl Tab {
-    pub fn open(path: &Path, notifier: Notifier) -> io::Result<Tab> {
-        let doc = Document::open(path, DocumentOptions::default(), notifier.clone())?;
-        Ok(Tab::new(path.to_path_buf(), Some(doc), None, notifier))
+    pub fn open(path: &Path, notifier: Notifier, encoding: Option<Encoding>) -> io::Result<Tab> {
+        let options = DocumentOptions {
+            encoding,
+            ..DocumentOptions::default()
+        };
+        let doc = Document::open(path, options, notifier.clone())?;
+        let mut tab = Tab::new(path.to_path_buf(), Some(doc), None, notifier);
+        tab.encoding = encoding;
+        Ok(tab)
     }
 
     /// A tab for a file being decompressed. The document opens when the partial file exists.
@@ -83,6 +95,8 @@ impl Tab {
             filtered: LogViewState::default(),
             search: SearchState::default(),
             quick: QuickFind::default(),
+            marks: Arc::default(),
+            encoding: None,
             generation: 0,
             gunzip,
             message: None,
@@ -118,9 +132,15 @@ impl Tab {
         };
         let snapshot = doc.snapshot();
         if snapshot.generation != self.generation {
+            // The file was truncated or replaced: positions and marks were about the old
+            // content.
             self.generation = snapshot.generation;
             self.main.reset();
             self.filtered.reset();
+            if !self.marks.is_empty() {
+                self.marks = Arc::default();
+                self.set_message("Marks cleared: the file was rewritten");
+            }
         }
         if let Some(session) = &mut self.search.session {
             session.update(&snapshot);
@@ -140,9 +160,13 @@ impl Tab {
         }
     }
 
-    /// The rows of the filtered view, when there is a search.
+    /// The rows of the filtered view, when there is a search or a mark.
     pub fn filtered_rows(&self) -> Option<FilteredRows> {
-        let results = self.search.results()?;
+        let matches = self.search.results();
+        if matches.is_none() && self.marks.is_empty() {
+            return None;
+        }
+        let results = Filtered::new(matches, &self.marks);
         let snapshot = self.doc.as_ref()?.snapshot();
         let (line_count, longest) = {
             let index = snapshot.index.read().unwrap();
@@ -194,6 +218,82 @@ impl Tab {
             return;
         }
         self.set_message("Nothing to find: press / to type text");
+    }
+
+    /// Marks or unmarks a line.
+    pub fn toggle_mark(&mut self, line: u64) {
+        let marked = Arc::make_mut(&mut self.marks).toggle(line);
+        self.set_message(format!(
+            "{} line {}",
+            if marked { "Marked" } else { "Unmarked" },
+            format::count(line + 1)
+        ));
+    }
+
+    /// Goes to the next or previous mark from the current line.
+    pub fn goto_mark(&mut self, forward: bool) {
+        if self.marks.is_empty() {
+            self.set_message("No marks: click the gutter left of a line number, or press m");
+            return;
+        }
+        let from = self
+            .main
+            .cursor
+            .unwrap_or_else(|| self.main.viewport.first_row());
+        let found = if forward {
+            self.marks.next_after(from)
+        } else {
+            self.marks.prev_before(from)
+        };
+        match found {
+            Some(line) => self.main.jump_to_row(line),
+            None => self.set_message(if forward {
+                "No more marks below"
+            } else {
+                "No more marks above"
+            }),
+        }
+    }
+
+    pub fn clear_marks(&mut self) {
+        self.marks = Arc::default();
+    }
+
+    /// Decodes the file as `encoding`, or as detected for `None`.
+    pub fn set_encoding(&mut self, encoding: Option<Encoding>) {
+        self.encoding = encoding;
+        if let Some(doc) = &self.doc {
+            doc.set_encoding(encoding);
+        }
+    }
+
+    /// What to remember about this file.
+    pub fn file_state(&self) -> FileState {
+        FileState {
+            path: self.path.clone(),
+            top: self.main.viewport.first_row(),
+            cursor: self.main.cursor,
+            follow: self.main.follow,
+            search: self.search.active_query(),
+            marks: self.marks.iter().collect(),
+            encoding: self.encoding,
+            len: self.file_len(),
+        }
+    }
+
+    /// Puts back a file's remembered position, marks and search. If the file is shorter than
+    /// it was, it probably holds other content now, so only the search comes back.
+    pub fn restore(&mut self, state: &FileState) {
+        if self.file_len() >= state.len {
+            self.main.pending_top = Some(state.top);
+            self.main.cursor = state.cursor;
+            self.main.follow = state.follow;
+            self.marks = Arc::new(Marks::from_lines(state.marks.iter().copied()));
+        }
+        if let Some(query) = &state.search {
+            self.search.set_query(query);
+            self.search.run(self.notifier.clone());
+        }
     }
 
     /// Finds `text` from the current line (`*`, `#`).
@@ -254,17 +354,24 @@ impl Tab {
         {
             return Ok(()); // the file is still being written; it updates by itself
         }
-        let doc = Document::open(
-            &self.path,
-            DocumentOptions::default(),
-            self.notifier.clone(),
-        )?;
+        let options = DocumentOptions {
+            encoding: self.encoding,
+            ..DocumentOptions::default()
+        };
+        let doc = Document::open(&self.path, options, self.notifier.clone())?;
         let line = self.main.cursor;
         self.doc = Some(doc);
         self.generation = 0;
         self.main.reset();
+        self.filtered.reset();
         if let Some(line) = line {
             self.main.pending_goto = Some(line);
+        }
+        // A new document starts at generation 0 too, so the search wouldn't notice: start it
+        // again.
+        if let Some(query) = self.search.active_query() {
+            self.search.set_query(&query);
+            self.search.run(self.notifier.clone());
         }
         self.set_message("Reloaded");
         Ok(())
@@ -282,8 +389,8 @@ impl Tab {
             };
             parts.push(format!("{} lines", format::count(lines)));
             parts.push(format::bytes(status.file_len));
-            parts.push(snapshot.encoding.encoding.name().to_string());
-            if !snapshot.encoding.encoding.is_supported() {
+            parts.push(snapshot.encoding().name().to_string());
+            if !snapshot.encoding().is_supported() {
                 parts.push("not supported yet: shown as UTF-8".into());
             }
             if status.indexing && scanned < status.file_len {

@@ -35,7 +35,10 @@ const PART_BYTES: u64 = 32 * 1024 * 1024;
 /// Lines per step when searching backwards.
 const BACK_WINDOW_LINES: u64 = 64 * 4096;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum Mode {
     #[default]
     Regex,
@@ -58,7 +61,8 @@ impl Mode {
 }
 
 /// What to search for.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Query {
     pub pattern: String,
     pub mode: Mode,
@@ -178,6 +182,11 @@ impl Matcher {
     /// True if one line (without its newline) matches, before inversion.
     pub fn is_match(&self, line: &[u8]) -> bool {
         self.bytes.is_match(line)
+    }
+
+    /// True if decoded text matches, before inversion.
+    pub fn matches_text(&self, text: &str) -> bool {
+        self.text.is_match(text)
     }
 
     /// Byte ranges of the matches in `text`, for highlighting. None for an inverted search.
@@ -365,7 +374,7 @@ impl MatchSet {
 
     /// Adds the results for the part of the file starting at line `from_line`. Parts must not
     /// overlap.
-    fn insert(&mut self, from_line: u64, set: Arc<LineSet>) {
+    pub(crate) fn insert(&mut self, from_line: u64, set: Arc<LineSet>) {
         let at = self.parts.partition_point(|(from, _)| *from < from_line);
         self.parts.insert(at, (from_line, set));
         self.recount();

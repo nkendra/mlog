@@ -1,17 +1,20 @@
 //! GUI-independent engine for mlog.
 //!
 //! Everything that isn't drawing: file access through positional reads and a block cache, the
-//! sparse record index, change detection, text decoding and gzip. Later: search, marks,
-//! highlighters, the XML object index, packs and the query layer. This crate never depends on a
+//! sparse record index, change detection, text decoding, gzip, search, marks, highlighters and
+//! settings. Later: the XML object index, packs and the query layer. This crate never depends on a
 //! GUI, async or network crate. See `docs/architecture.md`, section 5.
 
 pub mod decode;
 pub mod document;
 pub mod gzip;
+pub mod highlight;
 pub mod index;
 pub mod lineset;
+pub mod marks;
 pub mod platform;
 pub mod search;
+pub mod settings;
 pub mod source;
 pub mod view;
 

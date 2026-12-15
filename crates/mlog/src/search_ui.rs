@@ -6,18 +6,17 @@ use eframe::egui::{
     self, Color32, CornerRadius, Id, Key, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use mlog_core::document::{Notifier, Snapshot};
+use mlog_core::marks::{Filtered, Marks};
 use mlog_core::search::{Find, MatchSet, Matcher, Mode, Query, Session};
 use mlog_core::view::Viewport;
 
 use crate::format;
-use crate::log_view::{MAX_LAYOUT_BYTES, Row, RowSource};
+use crate::log_view::{MARK_COLOR, MAX_LAYOUT_BYTES, Row, RowSource};
 
 /// Colours of search matches and Quick Find matches.
 pub const MATCH_BG: Color32 = Color32::from_rgb(0xf2, 0xc5, 0x3d);
 pub const QUICK_BG: Color32 = Color32::from_rgb(0xff, 0x8c, 0x2a);
 pub const MATCH_FG: Color32 = Color32::from_rgb(0x10, 0x10, 0x10);
-/// Most searches remembered.
-const HISTORY: usize = 50;
 
 /// The search bar's state and the search it runs.
 #[derive(Default)]
@@ -60,18 +59,33 @@ impl SearchState {
     }
 
     /// Starts searching for the current text.
-    pub fn run(&mut self, notifier: Notifier, history: &mut Vec<String>) {
+    /// Starts searching for the current text. Returns false if it can't be searched for.
+    pub fn run(&mut self, notifier: Notifier) -> bool {
         match Matcher::new(&self.query()) {
             Ok(matcher) => {
                 self.session = Some(Session::new(Arc::new(matcher), notifier));
                 self.error = None;
-                history.retain(|h| *h != self.text);
-                history.insert(0, self.text.clone());
-                history.truncate(HISTORY);
                 self.history_pos = None;
+                true
             }
-            Err(err) => self.error = Some(err),
+            Err(err) => {
+                self.error = Some(err);
+                false
+            }
         }
+    }
+
+    /// Sets the bar to `query`, as when a file's last search is restored.
+    pub fn set_query(&mut self, query: &Query) {
+        self.text = query.pattern.clone();
+        self.mode = query.mode;
+        self.ignore_case = query.ignore_case;
+        self.invert = query.invert;
+    }
+
+    /// The query of the running search, if any.
+    pub fn active_query(&self) -> Option<Query> {
+        self.session.as_ref().map(|s| s.matcher().query().clone())
     }
 
     pub fn clear(&mut self) {
@@ -222,10 +236,10 @@ pub fn search_bar(
     out
 }
 
-/// The rows of the filtered view: matching lines, in file order.
+/// The rows of the filtered view: matching and marked lines, in file order.
 pub struct FilteredRows {
     pub snapshot: Arc<Snapshot>,
-    pub results: MatchSet,
+    pub results: Filtered,
     pub line_count: u64,
     pub longest: u64,
 }
@@ -450,12 +464,18 @@ pub fn overview(
     rect: Rect,
     line_count: u64,
     results: Option<&MatchSet>,
+    marks: &Marks,
     viewport: &Viewport,
 ) -> Option<u64> {
     let response = ui.interact(rect, Id::unique("overview"), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals();
-    painter.rect_filled(rect, CornerRadius::ZERO, visuals.faint_bg_color);
+    // An opaque fill: `faint_bg_color` is a tint that shows whatever is underneath.
+    painter.rect_filled(rect, CornerRadius::ZERO, visuals.extreme_bg_color);
+    painter.line_segment(
+        [rect.left_top(), rect.left_bottom()],
+        Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color),
+    );
     if line_count == 0 {
         return None;
     }
@@ -483,6 +503,21 @@ pub fn overview(
                     MATCH_BG,
                 );
             }
+        }
+    }
+    if !marks.is_empty() {
+        // Marks on top, in their own colour, a little taller so a single one stands out.
+        let rows = height.floor() as u64;
+        for mark in marks.iter() {
+            let y = (mark.min(line_count - 1) * rows / line_count) as f32;
+            painter.rect_filled(
+                Rect::from_min_size(
+                    egui::pos2(rect.left() + 1.0, rect.top() + y - 1.0),
+                    Vec2::new(rect.width() - 2.0, 3.0),
+                ),
+                CornerRadius::ZERO,
+                MARK_COLOR,
+            );
         }
     }
     // The part of the file on screen.

@@ -3,7 +3,8 @@
 
 use std::borrow::Cow;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Encoding {
     Utf8,
     /// ISO-8859-1: every byte is the code point of the same value. Never fails to decode.
@@ -25,6 +26,28 @@ impl Encoding {
 
     pub fn is_supported(self) -> bool {
         matches!(self, Encoding::Utf8 | Encoding::Latin1)
+    }
+
+    /// The encodings a user can choose.
+    pub const CHOICES: [Encoding; 2] = [Encoding::Utf8, Encoding::Latin1];
+
+    pub(crate) fn to_u8(self) -> u8 {
+        match self {
+            Encoding::Utf8 => 1,
+            Encoding::Latin1 => 2,
+            Encoding::Utf16Le => 3,
+            Encoding::Utf16Be => 4,
+        }
+    }
+
+    pub(crate) fn from_u8(value: u8) -> Option<Encoding> {
+        match value {
+            1 => Some(Encoding::Utf8),
+            2 => Some(Encoding::Latin1),
+            3 => Some(Encoding::Utf16Le),
+            4 => Some(Encoding::Utf16Be),
+            _ => None,
+        }
     }
 }
 

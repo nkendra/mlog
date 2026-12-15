@@ -10,9 +10,13 @@ publish.workspace = true
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
+directories = "6"
 eframe = "0.38.0"
 mlog-core = { path = "../mlog-core" }
 rfd = { version = "0.18", default-features = false }
+# Already used by egui to read fonts; mlog uses it to check a font file before handing it over,
+# since egui panics on one it can't parse.
+skrifa = { version = "0.49.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.0", features = ["wgpu", "snapshot", "eframe"] }

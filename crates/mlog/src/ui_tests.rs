@@ -11,6 +11,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
 use crate::app::MlogApp;
+use crate::config::Store;
 
 /// A fictional log of about `bytes` bytes.
 pub fn sample_log(dir: &Path, name: &str, bytes: u64) -> PathBuf {
@@ -28,6 +29,11 @@ pub fn sample_log(dir: &Path, name: &str, bytes: u64) -> PathBuf {
 }
 
 pub fn harness(files: Vec<PathBuf>) -> Harness<'static, MlogApp> {
+    harness_with(files, Store::default())
+}
+
+/// A harness whose settings and state are kept in `store`.
+pub fn harness_with(files: Vec<PathBuf>, store: Store) -> Harness<'static, MlogApp> {
     let builder = Harness::builder()
         .with_size(egui::Vec2::new(1000.0, 640.0))
         .with_pixels_per_point(1.0)
@@ -39,7 +45,7 @@ pub fn harness(files: Vec<PathBuf>) -> Harness<'static, MlogApp> {
     } else {
         builder
     };
-    builder.build_eframe(move |cc| MlogApp::new(&cc.egui_ctx, files))
+    builder.build_eframe(move |cc| MlogApp::new(&cc.egui_ctx, files, store))
 }
 
 /// Steps until every tab has finished indexing.
@@ -388,6 +394,25 @@ fn first_screen_latency() {
     }
     let first = started.elapsed();
     screenshot(&mut harness, "big-first-screen");
+    // With `MLOG_BIG_HIGHLIGHT`, colour lines too (two highlighters and a mark), to time
+    // frames with decorations.
+    if let Some(pattern) = std::env::var_os("MLOG_BIG_HIGHLIGHT") {
+        use mlog_core::highlight::{Rgb, Rule};
+        harness.state_mut().settings_mut().highlighters = vec![
+            Rule {
+                pattern: pattern.to_string_lossy().into_owned(),
+                background: Some(Rgb(0x1f, 0x3a, 0x5a)),
+                ..Rule::default()
+            },
+            Rule {
+                pattern: "[0-9]{6,}".into(),
+                foreground: Some(Rgb(0xf0, 0xc0, 0x40)),
+                ..Rule::default()
+            },
+        ];
+        harness.state_mut().tabs_mut()[0].toggle_mark(3);
+        harness.run_steps(2);
+    }
 
     // Optionally wait for the whole file, then jump anywhere in it (cold reads).
     if std::env::var_os("MLOG_BIG_WAIT").is_some() {
@@ -590,4 +615,212 @@ fn search_frame_times() {
         total.as_secs_f64() * 1000.0 / f64::from(frames),
         worst.as_secs_f64() * 1000.0
     );
+}
+
+fn click_at(harness: &mut Harness<'_, MlogApp>, pos: egui::Pos2) {
+    harness.event(egui::Event::PointerMoved(pos));
+    harness.step();
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        harness.step();
+    }
+    harness.run_steps(2);
+}
+
+fn marks(harness: &Harness<'_, MlogApp>) -> Vec<u64> {
+    harness.state().tabs()[0].marks.iter().collect()
+}
+
+#[test]
+fn marks_from_keys_and_the_gutter() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sample_log(dir.path(), "app.log", 1_000_000);
+    let mut harness = harness(vec![path]);
+    settle(&mut harness);
+
+    // `m` marks the current line; the filtered view then shows it, with no search.
+    type_text(&mut harness, "5j");
+    type_text(&mut harness, "m");
+    assert_eq!(marks(&harness), [4]);
+    type_text(&mut harness, "40j");
+    type_text(&mut harness, "m");
+    assert_eq!(marks(&harness), [4, 44]);
+    assert_eq!(
+        harness.state().tabs()[0]
+            .filtered_rows()
+            .unwrap()
+            .results
+            .len(),
+        2
+    );
+
+    // `[` and `]` step between marks.
+    type_text(&mut harness, "[");
+    assert_eq!(harness.state().tabs()[0].main.cursor, Some(4));
+    type_text(&mut harness, "]");
+    assert_eq!(harness.state().tabs()[0].main.cursor, Some(44));
+
+    // A click on the gutter's left edge marks that row; another click unmarks it.
+    let before = marks(&harness);
+    let row_y = 50.0 + 18.0 * 2.5; // about the third row
+    click_at(&mut harness, egui::pos2(5.0, row_y));
+    let after = marks(&harness);
+    assert_eq!(after.len(), before.len() + 1, "{after:?}");
+    screenshot(&mut harness, "marks");
+    click_at(&mut harness, egui::pos2(5.0, row_y));
+    assert_eq!(marks(&harness), before);
+
+    // A search merges its matches with the marks.
+    let tab = &mut harness.state_mut().tabs_mut()[0];
+    tab.search.text = "ERROR".into();
+    let notifier = std::sync::Arc::new(|| {});
+    assert!(tab.search.run(notifier));
+    settle_search(&mut harness);
+    let tab = &harness.state().tabs()[0];
+    let matches = tab.search.results().unwrap().len();
+    let shown = tab.filtered_rows().unwrap().results.len();
+    let extra = marks(&harness)
+        .iter()
+        .filter(|&&m| !tab.search.results().unwrap().contains(m))
+        .count() as u64;
+    assert_eq!(shown, matches + extra);
+    screenshot(&mut harness, "marks-and-search");
+}
+
+#[test]
+fn highlighters_settings_and_themes() {
+    use mlog_core::highlight::{Rgb, Rule};
+    use mlog_core::settings::{Density, Theme};
+    let dir = tempfile::tempdir().unwrap();
+    let path = sample_log(dir.path(), "app.log", 500_000);
+    let mut harness = harness(vec![path]);
+    settle(&mut harness);
+    {
+        let settings = harness.state_mut().settings_mut();
+        settings.highlighters = vec![
+            Rule {
+                pattern: "ERROR".into(),
+                foreground: Some(Rgb(0xff, 0xff, 0xff)),
+                background: Some(Rgb(0x8a, 0x22, 0x22)),
+                ..Rule::default()
+            },
+            Rule {
+                pattern: "WARN".into(),
+                foreground: Some(Rgb(0xf0, 0xc0, 0x40)),
+                ..Rule::default()
+            },
+            Rule {
+                pattern: "[db]".into(),
+                mode: mlog_core::search::Mode::Fixed,
+                background: Some(Rgb(0x1f, 0x3a, 0x5a)),
+                ..Rule::default()
+            },
+        ];
+    }
+    harness.run_steps(3);
+    screenshot(&mut harness, "highlighters");
+
+    harness.state_mut().open_windows(false, true);
+    harness.run_steps(3);
+    screenshot(&mut harness, "highlighters-window");
+    harness.get_by_label("Add highlighter").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state_mut().settings_mut().highlighters.len(), 4);
+
+    harness.state_mut().open_windows(true, false);
+    harness.run_steps(3);
+    screenshot(&mut harness, "settings-window");
+    harness.get_by_label("Larger").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state_mut().settings_mut().font_size, 14.0);
+
+    harness.state_mut().open_windows(false, false);
+    {
+        let settings = harness.state_mut().settings_mut();
+        settings.theme = Theme::Light;
+        settings.density = Density::Compact;
+    }
+    harness.run_steps(4);
+    screenshot(&mut harness, "light-compact");
+
+    // A system font, if this machine has one.
+    if let Some((_, font)) = crate::config::system_monospace_fonts().into_iter().next() {
+        harness.state_mut().settings_mut().font_file = Some(font);
+        harness.run_steps(4);
+        screenshot(&mut harness, "system-font");
+        assert!(!harness.state().has_dialog(), "the font should load");
+    }
+    // A file that isn't a font is refused, not a crash.
+    let not_font = dir.path().join("not-a-font.ttf");
+    std::fs::write(&not_font, b"hello").unwrap();
+    harness.state_mut().settings_mut().font_file = Some(not_font);
+    harness.run_steps(3);
+    assert!(harness.state().has_dialog());
+    assert_eq!(harness.state_mut().settings_mut().font_file, None);
+}
+
+#[test]
+fn files_come_back_where_they_were_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let a = sample_log(dir.path(), "a.log", 1_000_000);
+    let b = sample_log(dir.path(), "b.log", 300_000);
+    {
+        let mut harness = harness_with(vec![a.clone(), b.clone()], Store::in_dir(config.path()));
+        settle(&mut harness);
+        // In a.log: go to line 2,000, mark two lines, search.
+        harness.state_mut().tabs_mut()[0].main.want_focus = true;
+        harness.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::OpenBracket);
+        harness.run_steps(2);
+        assert_eq!(harness.state().tabs()[0].path, a);
+        type_text(&mut harness, "2000G");
+        type_text(&mut harness, "m");
+        type_text(&mut harness, "3j");
+        type_text(&mut harness, "m");
+        let tab = &mut harness.state_mut().tabs_mut()[0];
+        tab.search.text = "WARN".into();
+        tab.search.focus = true;
+        harness.run_steps(2);
+        press(&mut harness, Key::Enter);
+        settle_search(&mut harness);
+        assert_eq!(harness.state().state().history, ["WARN"]);
+        // Close b.log: it goes to the recent list.
+        harness.state_mut().tabs_mut()[0].main.want_focus = true;
+        harness.run_steps(1);
+        harness.key_press_modifiers(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::CloseBracket);
+        harness.run_steps(1);
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::W);
+        harness.run_steps(2);
+        assert_eq!(harness.state().tabs().len(), 1);
+    } // Dropping the app saves its state.
+    assert!(config.path().join("state.toml").is_file());
+
+    // Started with no files: a.log reopens where it was.
+    let mut harness = harness_with(Vec::new(), Store::in_dir(config.path()));
+    settle(&mut harness);
+    settle_search(&mut harness);
+    let tab = &harness.state().tabs()[0];
+    assert_eq!(harness.state().tabs().len(), 1);
+    assert_eq!(tab.path, a);
+    assert_eq!(tab.main.cursor, Some(2002));
+    assert_eq!(marks(&harness), [1999, 2002]);
+    assert_eq!(tab.search.text, "WARN");
+    assert!(!tab.search.results().unwrap().is_empty());
+    let first = tab.main.viewport.first_row();
+    assert!((1900..=2002).contains(&first), "top {first}");
+    // b.log is in the recent list with its position.
+    let recent: Vec<_> = harness
+        .state()
+        .state()
+        .recent
+        .iter()
+        .map(|f| f.path.clone())
+        .collect();
+    assert!(recent.contains(&b), "{recent:?}");
+    screenshot(&mut harness, "restored");
 }

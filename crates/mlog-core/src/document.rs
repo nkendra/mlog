@@ -4,13 +4,13 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::decode::{self, Detected};
+use crate::decode::{self, Detected, Encoding};
 use crate::index::{self, Extended, RecordIndex};
 use crate::source::{Change, DEFAULT_CACHE_BYTES, Source};
 
@@ -29,6 +29,8 @@ const NOTIFY_EVERY: Duration = Duration::from_millis(50);
 pub struct DocumentOptions {
     pub poll_interval: Duration,
     pub cache_bytes: usize,
+    /// Decode as this encoding instead of the detected one.
+    pub encoding: Option<Encoding>,
 }
 
 impl Default for DocumentOptions {
@@ -36,6 +38,7 @@ impl Default for DocumentOptions {
         DocumentOptions {
             poll_interval: Duration::from_millis(250),
             cache_bytes: DEFAULT_CACHE_BYTES,
+            encoding: None,
         }
     }
 }
@@ -58,7 +61,11 @@ pub enum FileEvent {
 pub struct Snapshot {
     pub source: Source,
     pub index: RwLock<RecordIndex>,
-    pub encoding: Detected,
+    /// What the start of the file looks like. See [`Snapshot::encoding`] for the encoding in use.
+    pub detected: Detected,
+    /// An encoding chosen by the user, as [`Encoding::to_u8`], or 0. Changing it needs no new
+    /// index: line ends are found the same way in every supported encoding.
+    forced: AtomicU8,
     pub generation: u64,
 }
 
@@ -87,6 +94,8 @@ pub struct Line {
 
 struct Shared {
     snapshot: RwLock<Arc<Snapshot>>,
+    /// The user's encoding choice, kept for snapshots made by later reloads.
+    forced: Mutex<Option<Encoding>>,
     status: Mutex<Status>,
     cancel: AtomicBool,
 }
@@ -106,10 +115,11 @@ pub struct Document {
 impl Document {
     /// Opens `path` and starts indexing it in the background.
     pub fn open(path: &Path, options: DocumentOptions, notifier: Notifier) -> io::Result<Self> {
-        let snapshot = load(path, options.cache_bytes, 0)?;
+        let snapshot = load(path, options.cache_bytes, 0, options.encoding)?;
         let file_len = snapshot.source.len()?;
         let shared = Arc::new(Shared {
             snapshot: RwLock::new(Arc::new(snapshot)),
+            forced: Mutex::new(options.encoding),
             status: Mutex::new(Status {
                 file_len,
                 indexing: true,
@@ -144,6 +154,13 @@ impl Document {
         let _ = self.control.send(Control::PathChanged(path.to_path_buf()));
     }
 
+    /// Decodes the file as `encoding` from now on, or as detected for `None`. Takes effect at
+    /// once; the index is kept.
+    pub fn set_encoding(&self, encoding: Option<Encoding>) {
+        *self.shared.forced.lock().unwrap() = encoding;
+        self.snapshot().force_encoding(encoding);
+    }
+
     /// Asks the worker to check the file now instead of at the next poll.
     pub fn poll_now(&self) {
         let _ = self.control.send(Control::PollNow);
@@ -166,6 +183,21 @@ impl Drop for Document {
 }
 
 impl Snapshot {
+    /// The encoding lines are decoded with: the user's choice, or the detected one.
+    pub fn encoding(&self) -> Encoding {
+        Encoding::from_u8(self.forced.load(Ordering::Relaxed)).unwrap_or(self.detected.encoding)
+    }
+
+    /// The encoding the user chose, if any.
+    pub fn forced_encoding(&self) -> Option<Encoding> {
+        Encoding::from_u8(self.forced.load(Ordering::Relaxed))
+    }
+
+    fn force_encoding(&self, encoding: Option<Encoding>) {
+        self.forced
+            .store(encoding.map_or(0, Encoding::to_u8), Ordering::Relaxed);
+    }
+
     pub fn line_count(&self) -> u64 {
         self.index.read().unwrap().len()
     }
@@ -179,11 +211,12 @@ impl Snapshot {
             .ranges(first, count, &self.source)?;
         let mut lines = Vec::with_capacity(ranges.len());
         let mut buf = Vec::new();
+        let encoding = self.encoding();
         for (i, range) in ranges.into_iter().enumerate() {
             let number = first + i as u64;
             let mut start = range.start;
             if start == 0 {
-                start += self.encoding.bom_len as u64;
+                start += self.detected.bom_len as u64;
             }
             let len = range.end.saturating_sub(start);
             let truncated = len > max_bytes as u64;
@@ -191,12 +224,12 @@ impl Snapshot {
             buf.resize(take, 0);
             let n = self.source.read_at(start, &mut buf)?;
             let mut bytes = &buf[..n];
-            if truncated && self.encoding.encoding == decode::Encoding::Utf8 {
+            if truncated && encoding == Encoding::Utf8 {
                 bytes = decode::trim_partial_utf8(bytes);
             }
             lines.push(Line {
                 number,
-                text: decode::decode_line(bytes, self.encoding.encoding).into_owned(),
+                text: decode::decode_line(bytes, encoding).into_owned(),
                 truncated,
                 len,
             });
@@ -205,17 +238,24 @@ impl Snapshot {
     }
 }
 
-fn load(path: &Path, cache_bytes: usize, generation: u64) -> io::Result<Snapshot> {
+fn load(
+    path: &Path,
+    cache_bytes: usize,
+    generation: u64,
+    forced: Option<Encoding>,
+) -> io::Result<Snapshot> {
     let source = Source::open_with_cache(path, cache_bytes)?;
     let mut sample = vec![0u8; ENCODING_SAMPLE];
     let n = source.read_uncached(0, &mut sample)?;
-    let encoding = decode::detect(&sample[..n]);
-    Ok(Snapshot {
+    let snapshot = Snapshot {
         source,
         index: RwLock::new(RecordIndex::new()),
-        encoding,
+        detected: decode::detect(&sample[..n]),
+        forced: AtomicU8::new(0),
         generation,
-    })
+    };
+    snapshot.force_encoding(forced);
+    Ok(snapshot)
 }
 
 struct Worker {
@@ -352,7 +392,8 @@ impl Worker {
     fn reload(&mut self, event: FileEvent) -> io::Result<()> {
         let old = self.snapshot();
         let path = old.source.path();
-        let snapshot = load(&path, self.options.cache_bytes, old.generation + 1)?;
+        let forced = *self.shared.forced.lock().unwrap();
+        let snapshot = load(&path, self.options.cache_bytes, old.generation + 1, forced)?;
         let len = snapshot.source.len()?;
         *self.shared.snapshot.write().unwrap() = Arc::new(snapshot);
         self.probe.clear();
