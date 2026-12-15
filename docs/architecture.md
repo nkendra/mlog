@@ -148,18 +148,31 @@ Dependencies point one way: `mlog` → `mlog-ai` → `mlog-core`. Nothing depend
 
 ### 5.3 Search
 
-- **Buffer-oriented** (the ripgrep approach): find matches in a large chunk, then count newlines
-  to get line numbers. Milestone M3 starts with a spike on `grep-searcher` + `grep-regex`
-  (ripgrep's crates, MIT/Unlicense). The fallback is our own chunked engine on `regex::bytes`.
-- **Modes:** regular expression, wildcard (`*`, `?`, `[]`), fixed string. Options:
-  case-insensitive and inverse.
-- **Execution:** parallel over checkpoint-aligned ranges (`rayon`), progressive, cancellable.
-  When the file grows, only the new range is searched.
-- **Results:** `MatchSet` is a sorted `Vec<u64>` of record numbers.
-- **`LineSet` algebra.** An ordered set of record numbers with `len`, `nth(i)` and `rank(record)`.
-  Match sets, marks, context expansion, and unions or intersections of these are all
-  `LineSet`s. The filtered view shows one, materialised when its inputs change.
-- **In-line highlighting.** Match spans are recomputed only for the visible rows.
+- **Buffer-oriented** (the ripgrep approach): run `regex::bytes` over a 4 MiB chunk, then count
+  newlines to get line numbers. A match that crosses a newline (possible with `\s` or `[^x]`) is
+  checked again against its first line alone, so results are always per line. Our own engine
+  reached 12 to 15 GiB/s on a cached file and disk speed on a larger one (`benchmarks.md`, M3),
+  so the planned `grep-searcher` spike wasn't needed (decision D19).
+- **Modes:** regular expression, wildcard (`*`, `?`, `[]`, `[!]`), fixed string. Options:
+  ignore case, and inverse. Regexes use multi-line mode with CRLF support, so `^` and `$` work
+  per line in CRLF files too.
+- **Execution:** a `Job` splits the range into parts of about 32 MiB, cut at index checkpoints
+  so each part knows its first line number, and runs them on one thread per core. Results
+  appear as parts finish. Cancelling sets a flag the threads check between chunks; it takes
+  2 to 11 ms.
+- **Sessions:** a `Session` keeps a search current. It searches what is indexed, then only what
+  is indexed or appended later; an unterminated last line is searched again once it grows. A
+  reload of the file starts over. This is the auto-refresh, and it is always on.
+- **Results:** `MatchSet` is a list of per-part `LineSet`s, so adding a finished part doesn't
+  copy the others.
+- **`LineSet`.** An ordered set of line numbers in blocks of 65,536, each a sorted array of
+  16-bit offsets while sparse, or a bitmap once dense: at most about 2 bytes per line held, or 1
+  bit per line in range. It has `len`, `nth(i)`, `rank(line)` and `contains`. Marks, context
+  lines and combined filters will build on it.
+- **Quick Find** (`Find`) looks for the next or previous match from a line on a background
+  thread: forward in one scan, backward in windows of 262,144 lines.
+- **In-line highlighting.** Match spans are computed only for the visible rows, from a second
+  regex compiled for decoded text.
 
 ### 5.4 XML object index
 
@@ -506,6 +519,8 @@ possible without a rewrite:
 | D16 | MCP first; in-app assistant decided at M11. | Least to build, and it uses the existing Claude Code setup. |
 | D17 | Our own CSV engine; DuckDB possibly a later plugin. | Lighter, and shares the scroller and index. |
 | D18 | macOS first; Linux and Windows kept possible. | The user's platform; portability rules avoid a rewrite. |
+| D19 | Our own chunked search engine on `regex::bytes`, not `grep-searcher`. | It matched `rg` counts, ran faster than `rg` on cached files (parallel parts) and at disk speed otherwise, and fits checkpoint-aligned parts, inverted ranges and early stops directly. |
+| D20 | Search results as compact `LineSet`s (array or bitmap per 65,536 lines). | A search can match most of a billion lines; a `Vec<u64>` would need gigabytes. |
 
 ## 14. Dependencies
 

@@ -3,9 +3,10 @@
 A fast log file explorer for very large files: a modern successor to
 [glogg](https://github.com/nickbnf/glogg).
 
-> **Status: pre-alpha.** The big-file engine (M1) and the main view (M2) work: mlog opens
-> multi-GB files at once, indexes them at disk or page-cache speed, scrolls and jumps anywhere
-> instantly, and follows growing files. Search arrives in M3. See [docs/plan.md](docs/plan.md)
+> **Status: pre-alpha.** The big-file engine (M1), the main view (M2) and search (M3) work:
+> mlog opens multi-GB files at once, indexes them at disk or page-cache speed, scrolls and jumps
+> anywhere instantly, follows growing files, and searches them in parallel with results shown
+> as they arrive. See [docs/plan.md](docs/plan.md)
 > for progress and [docs/benchmarks.md](docs/benchmarks.md) for numbers.
 
 ## Why
@@ -62,6 +63,9 @@ Keys in the view:
 | Left/Right, `h`/`l`, `0`/`$` | Scroll sideways |
 | `Ng` or `NG` | Go to line N; `g` alone or Cmd+L opens Go to Line; `G` goes to the end |
 | `f` | Follow the end of a growing file |
+| Cmd+F, then Enter | Search: matching lines fill the filtered view below |
+| `/`, then Enter or Shift+Enter | Quick Find forward or backward, without filtering |
+| `n`/`N`, `*`/`#` | Find again; find the selected text forward or backward |
 | Cmd+C | Copy the selection, or the current line |
 | Cmd+R, Cmd+W | Reload, close |
 
@@ -70,6 +74,7 @@ Command-line use (more subcommands will follow):
 ```sh
 mlog index app.log            # line count, longest line, encoding, indexing speed
 mlog lines app.log 1000 20    # print lines 1000 to 1019
+mlog search app.log 'ERROR|WARN'   # matching lines with line numbers (-c count, -i, -v, -F)
 mlog gunzip app.log.gz        # write app.log next to it (via app.log.partial); never overwrites
 ```
 

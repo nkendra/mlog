@@ -10,8 +10,9 @@ use std::sync::Arc;
 
 use eframe::egui::{
     Align2, Color32, CornerRadius, CursorIcon, Event, EventFilter, FontId, Galley, Id, Key, Pos2,
-    Rect, Sense, Stroke, StrokeKind, Ui, Vec2, text::CCursor, text::LayoutJob,
+    Rect, Sense, Stroke, StrokeKind, TextFormat, Ui, Vec2, text::CCursor, text::LayoutJob,
 };
+use mlog_core::search::Matcher;
 use mlog_core::view::{KeyCount, Selection, TextPos, Viewport, selection_text};
 
 use crate::format;
@@ -43,8 +44,26 @@ pub trait RowSource {
     fn rows(&self, first: u64, count: u64) -> Vec<Row>;
     /// The longest line, in bytes, for the horizontal scroll range.
     fn longest_line(&self) -> u64;
-    /// The row that shows `line`, or the nearest row before it.
+    /// The row that shows `line`, or the nearest row to it.
     fn row_for_line(&self, line: u64) -> u64;
+    /// Lines in the file (not rows in the view), for jumps to a line number.
+    fn line_count(&self) -> u64;
+    /// The largest line number shown, for the gutter width.
+    fn last_line(&self) -> u64;
+}
+
+/// Text to highlight wherever it appears in a row.
+#[derive(Clone)]
+pub struct Highlight {
+    pub matcher: Arc<Matcher>,
+    pub foreground: Color32,
+    pub background: Color32,
+}
+
+/// Decorations for the rows of a view. Later highlights win where they overlap.
+#[derive(Clone, Default)]
+pub struct Decor {
+    pub highlights: Vec<Highlight>,
 }
 
 /// What the user did in a view during one frame, for the owner to act on.
@@ -56,6 +75,14 @@ pub struct ViewResponse {
     pub open_goto: bool,
     /// The user typed `f`.
     pub toggle_follow: bool,
+    /// The current row changed because of the user (a click or a key).
+    pub cursor_moved: bool,
+    /// The user typed `/`.
+    pub open_quick_find: bool,
+    /// `n` (true, forward) or `N` (false, backward): repeat the last Quick Find.
+    pub find_again: Option<bool>,
+    /// `*` (true) or `#` (false): find the selected text forward or backward.
+    pub find_selection: Option<(String, bool)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -112,7 +139,7 @@ impl LogViewState {
 
     /// Jumps to a zero-based line, now if it is indexed, or as soon as it is.
     pub fn goto_line(&mut self, line: u64, rows: &dyn RowSource) {
-        if line < rows.row_count() {
+        if line < rows.line_count() {
             self.pending_goto = None;
             let row = rows.row_for_line(line);
             self.jump_to_row(row);
@@ -150,6 +177,7 @@ pub fn show(
     state: &mut LogViewState,
     rows: &dyn RowSource,
     style: &ViewStyle,
+    decor: &Decor,
 ) -> ViewResponse {
     let mut out = ViewResponse::default();
     let rect = ui.available_rect_before_wrap();
@@ -180,7 +208,7 @@ pub fn show(
         .viewport
         .resize(row_count, (layout.text.height() / layout.row_height) as f64);
     if let Some(line) = state.pending_goto
-        && line < row_count
+        && line < rows.line_count()
     {
         state.goto_line(line, rows);
     }
@@ -208,6 +236,7 @@ pub fn show(
         }
     }
 
+    let cursor_before = state.cursor;
     if has_focus {
         handle_keys(ui, state, rows, &layout, max_h, &mut out);
     }
@@ -231,6 +260,7 @@ pub fn show(
                 layout.char_width,
                 &style.font,
                 text_color,
+                decor,
             )
         })
         .collect();
@@ -363,6 +393,7 @@ pub fn show(
         out.message = Some(copy(ui, state, rows));
     }
 
+    out.cursor_moved = state.cursor != cursor_before;
     paint(
         ui, state, &layout, rows, &fetched, &galleys, first, has_focus, style, max_h,
     );
@@ -395,6 +426,7 @@ struct RowText {
 }
 
 impl RowText {
+    #[allow(clippy::too_many_arguments)]
     fn layout(
         ui: &Ui,
         text: &str,
@@ -402,6 +434,7 @@ impl RowText {
         char_width: f32,
         font: &FontId,
         color: Color32,
+        decor: &Decor,
     ) -> RowText {
         let display = mlog_core::decode::display_text(text);
         let total_chars = display.chars().count();
@@ -415,7 +448,7 @@ impl RowText {
         } else {
             (0, display.into_owned())
         };
-        let job = LayoutJob::simple_singleline(shown, font.clone(), color);
+        let job = highlighted_job(shown, font, color, decor);
         RowText {
             galley: ui.fonts_mut(|f| f.layout_job(job)),
             first_char,
@@ -469,6 +502,73 @@ impl RowText {
     }
 }
 
+/// A layout job for `text`, with every highlight's matches coloured.
+fn highlighted_job(text: String, font: &FontId, color: Color32, decor: &Decor) -> LayoutJob {
+    let plain = TextFormat::simple(font.clone(), color);
+    // Paint spans in order onto a list of (end, format) segments covering the text.
+    let mut segments: Vec<(usize, Option<usize>)> = vec![(text.len(), None)];
+    for (h, highlight) in decor.highlights.iter().enumerate() {
+        for span in highlight.matcher.spans(&text) {
+            paint_span(&mut segments, span.start, span.end, h);
+        }
+    }
+    if segments.len() == 1 && segments[0].1.is_none() {
+        return LayoutJob::simple_singleline(text, font.clone(), color);
+    }
+    let mut job = LayoutJob {
+        text: String::new(),
+        ..Default::default()
+    };
+    let mut start = 0;
+    for (end, h) in segments {
+        if end > start {
+            let format = match h {
+                Some(h) => TextFormat {
+                    color: decor.highlights[h].foreground,
+                    background: decor.highlights[h].background,
+                    ..plain.clone()
+                },
+                None => plain.clone(),
+            };
+            job.append(&text[start..end], 0.0, format);
+        }
+        start = end;
+    }
+    job.wrap.max_rows = 1;
+    job.break_on_newline = false;
+    job
+}
+
+/// Sets `start..end` to highlight `h` in a list of `(end, highlight)` segments.
+fn paint_span(segments: &mut Vec<(usize, Option<usize>)>, start: usize, end: usize, h: usize) {
+    let mut out = Vec::with_capacity(segments.len() + 2);
+    let mut seg_start = 0;
+    for &(seg_end, value) in segments.iter() {
+        // The part of this segment before, inside and after the span.
+        if seg_start < start.min(seg_end) {
+            out.push((start.min(seg_end), value));
+        }
+        let (a, b) = (seg_start.max(start), seg_end.min(end));
+        if a < b {
+            out.push((b, Some(h)));
+        }
+        if end.max(seg_start) < seg_end {
+            out.push((seg_end, value));
+        }
+        seg_start = seg_end;
+    }
+    // Merge neighbours with the same highlight.
+    out.dedup_by(|next, prev| {
+        if next.1 == prev.1 {
+            prev.0 = next.0;
+            true
+        } else {
+            false
+        }
+    });
+    *segments = out;
+}
+
 /// The text position under a point on screen.
 fn hit_test(
     pos: Pos2,
@@ -493,7 +593,7 @@ fn measure(ui: &Ui, rect: Rect, rows: &dyn RowSource, style: &ViewStyle) -> Layo
         ui.fonts_mut(|f| (f.row_height(&style.font), f.glyph_width(&style.font, '0')));
     let row_height = row_height.ceil() + 2.0;
     // Gutter wide enough for the largest line number shown.
-    let digits = format::digits(rows.row_count().max(1)).max(3) as f32;
+    let digits = format::digits(rows.last_line().max(1)).max(3) as f32;
     let gutter_width = digits * char_width + GUTTER_PAD * 2.0;
     let vbar = Rect::from_min_max(
         Pos2::new(rect.right() - SCROLLBAR, rect.top()),
@@ -624,6 +724,15 @@ fn handle_keys(
                             None => move_to(state, last),
                         },
                         'f' => out.toggle_follow = true,
+                        '/' => out.open_quick_find = true,
+                        'n' => out.find_again = Some(true),
+                        'N' => out.find_again = Some(false),
+                        '*' | '#' => match selected_text(state, rows) {
+                            Some(text) => out.find_selection = Some((text, c == '*')),
+                            None => {
+                                out.message = Some("Select some text on one line to find it".into())
+                            }
+                        },
                         _ => {}
                     }
                 }
@@ -631,6 +740,17 @@ fn handle_keys(
             _ => {}
         }
     }
+}
+
+/// The selected text, if the selection is on one line.
+fn selected_text(state: &LogViewState, rows: &dyn RowSource) -> Option<String> {
+    let selection = state.selection.filter(|s| !s.is_empty())?;
+    if selection.first_row() != selection.last_row() {
+        return None;
+    }
+    let row = rows.rows(selection.first_row(), 1).pop()?;
+    let text = selection_text(&selection, &[row.text]);
+    (!text.is_empty()).then_some(text)
 }
 
 /// Moves the current row by `delta`, starting from the top of the view if there is none.

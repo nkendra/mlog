@@ -11,13 +11,15 @@ use mlog_core::document::Notifier;
 use mlog_core::gzip;
 
 use crate::format;
-use crate::log_view::{self, RowSource, ViewStyle};
+use crate::log_view::{self, Decor, Highlight, RowSource, ViewStyle};
+use crate::search_ui;
 use crate::tab::Tab;
 
 const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
 const CLOSE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::W);
 const RELOAD: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::R);
 const GOTO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::L);
+const SEARCH: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
 const NEXT_TAB: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::CloseBracket);
 const PREV_TAB: KeyboardShortcut =
@@ -29,6 +31,8 @@ pub struct MlogApp {
     style: ViewStyle,
     notifier: Notifier,
     dialog: Option<Dialog>,
+    /// Earlier searches, most recent first.
+    history: Vec<String>,
 }
 
 /// At most one dialog is open at a time.
@@ -56,6 +60,7 @@ impl MlogApp {
             },
             notifier: Arc::new(move || repaint.request_repaint()),
             dialog: None,
+            history: Vec::new(),
         };
         for file in files {
             app.open(&file);
@@ -147,6 +152,11 @@ impl MlogApp {
         }
         if ui.input_mut(|i| i.consume_shortcut(&RELOAD)) {
             self.reload();
+        }
+        if ui.input_mut(|i| i.consume_shortcut(&SEARCH))
+            && let Some(tab) = self.active_tab()
+        {
+            tab.search.focus = true;
         }
         if ui.input_mut(|i| i.consume_shortcut(&GOTO)) && !self.tabs.is_empty() {
             self.dialog = Some(Dialog::GotoLine {
@@ -633,6 +643,187 @@ fn gzip_prompt(ui: &mut Ui, prompt: &GzipPrompt) -> Option<DialogAction> {
     action
 }
 
+/// Things a view asked for that need the whole app.
+#[derive(Default)]
+struct Requests {
+    toggle_follow: bool,
+    open_goto: bool,
+}
+
+impl MlogApp {
+    /// The active tab's views: main view with its overview bar and Quick Find bar, and below
+    /// them the search bar and the filtered view.
+    fn tab_views(&mut self, ui: &mut Ui) -> Requests {
+        let MlogApp {
+            tabs,
+            active,
+            style,
+            notifier,
+            history,
+            ..
+        } = self;
+        let active = *active;
+        let mut requests = Requests::default();
+        let Some(tab) = tabs.get_mut(active) else {
+            return requests;
+        };
+        let decor = decor_for(tab);
+
+        egui::Panel::bottom("filtered")
+            .resizable(true)
+            .default_size(260.0)
+            .min_size(80.0)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                let file_len = tab.file_len();
+                let bar = search_ui::search_bar(ui, &mut tab.search, history, file_len);
+                if bar.run {
+                    if tab.search.text.is_empty() {
+                        tab.search.clear();
+                    } else {
+                        tab.search.run(notifier.clone(), history);
+                        tab.filtered.reset();
+                    }
+                }
+                if bar.clear {
+                    tab.search.clear();
+                    tab.filtered.reset();
+                }
+                if bar.leave {
+                    tab.main.want_focus = true;
+                }
+                ui.add_space(2.0);
+                match tab.filtered_rows() {
+                    Some(rows) => {
+                        let response = log_view::show(
+                            ui,
+                            Id::unique(("filtered", active)),
+                            &mut tab.filtered,
+                            &rows,
+                            style,
+                            &decor,
+                        );
+                        if response.cursor_moved
+                            && let Some(line) =
+                                tab.filtered.cursor.and_then(|r| rows.results.nth(r))
+                        {
+                            // Clicking or moving in the filtered view shows the line in the
+                            // main view.
+                            tab.main.jump_to_row(line);
+                        }
+                        if let Some(message) = response.message {
+                            tab.set_message(message);
+                        }
+                        requests.open_goto |= response.open_goto;
+                    }
+                    None => {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "Matching lines appear here. Type a pattern above and press \
+                                 Enter. Press / in the main view to find text without filtering.",
+                            )
+                            .weak(),
+                        );
+                        // Keep the panel's size: a resizable panel otherwise shrinks to fit.
+                        ui.take_available_space();
+                    }
+                }
+            });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                let Some(rows) = tab.file_rows() else {
+                    ui.centered_and_justified(|ui| ui.label("Starting…"));
+                    return;
+                };
+                let full = ui.available_rect_before_wrap();
+                let quick_height = if tab.quick.open { 30.0 } else { 0.0 };
+                let (top, quick_rect) = full.split_top_bottom_at_y(full.bottom() - quick_height);
+                let (view_rect, overview_rect) =
+                    top.split_left_right_at_x(top.right() - search_ui::OVERVIEW_WIDTH);
+                let response = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(view_rect), |ui| {
+                        log_view::show(
+                            ui,
+                            Id::unique(("main", active)),
+                            &mut tab.main,
+                            &rows,
+                            style,
+                            &decor,
+                        )
+                    })
+                    .inner;
+                let results = tab.search.results();
+                if let Some(line) = search_ui::overview(
+                    ui,
+                    overview_rect,
+                    rows.row_count(),
+                    results.as_ref(),
+                    &tab.main.viewport,
+                ) {
+                    tab.main.viewport.center_on(line);
+                    tab.main.follow = false;
+                }
+                if tab.quick.open {
+                    ui.painter()
+                        .rect_filled(quick_rect, 0.0, ui.visuals().panel_fill);
+                    let quick = ui
+                        .scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(quick_rect.shrink2(Vec2::new(6.0, 2.0))),
+                            |ui| search_ui::quick_find_bar(ui, &mut tab.quick),
+                        )
+                        .inner;
+                    if let Some(forward) = quick.find {
+                        tab.find_again(forward);
+                    }
+                    if quick.close {
+                        tab.quick.open = false;
+                        tab.main.want_focus = true;
+                    }
+                }
+                if let Some(message) = response.message {
+                    tab.set_message(message);
+                }
+                requests.toggle_follow |= response.toggle_follow;
+                requests.open_goto |= response.open_goto;
+                if response.open_quick_find {
+                    tab.quick.open = true;
+                    tab.quick.focus = true;
+                }
+                if let Some(forward) = response.find_again {
+                    tab.find_again(forward);
+                }
+                if let Some((text, forward)) = response.find_selection {
+                    tab.find_text(text, forward);
+                }
+            });
+        requests
+    }
+}
+
+/// Highlights for a tab's views: search matches, then Quick Find matches on top.
+fn decor_for(tab: &Tab) -> Decor {
+    let mut decor = Decor::default();
+    if let Some(matcher) = tab.search.matcher() {
+        decor.highlights.push(Highlight {
+            matcher,
+            foreground: search_ui::MATCH_FG,
+            background: search_ui::MATCH_BG,
+        });
+    }
+    if let Some(matcher) = &tab.quick.matcher {
+        decor.highlights.push(Highlight {
+            matcher: matcher.clone(),
+            foreground: search_ui::MATCH_FG,
+            background: search_ui::QUICK_BG,
+        });
+    }
+    decor
+}
+
 impl eframe::App for MlogApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         if self.dialog.is_none() {
@@ -658,42 +849,20 @@ impl eframe::App for MlogApp {
         egui::Panel::bottom("status")
             .exact_size(24.0)
             .show(ui, |ui| self.status_bar(ui));
-        let frame = if self.tabs.is_empty() {
-            egui::Frame::central_panel(ui.style())
+        if self.tabs.is_empty() {
+            egui::CentralPanel::default().show(ui, |ui| self.welcome(ui));
         } else {
-            egui::Frame::NONE
-        };
-        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-            let active = self.active;
-            match self.tabs.get_mut(active) {
-                Some(tab) => {
-                    if let Some(rows) = tab.file_rows() {
-                        let response = log_view::show(
-                            ui,
-                            Id::unique(("main", active)),
-                            &mut tab.main,
-                            &rows,
-                            &self.style,
-                        );
-                        if let Some(message) = response.message {
-                            tab.set_message(message);
-                        }
-                        if response.toggle_follow {
-                            self.toggle_follow();
-                        }
-                        if response.open_goto {
-                            self.dialog = Some(Dialog::GotoLine {
-                                text: String::new(),
-                                focus: true,
-                            });
-                        }
-                    } else {
-                        ui.centered_and_justified(|ui| ui.label("Starting…"));
-                    }
-                }
-                None => self.welcome(ui),
+            let requests = self.tab_views(ui);
+            if requests.toggle_follow {
+                self.toggle_follow();
             }
-        });
+            if requests.open_goto {
+                self.dialog = Some(Dialog::GotoLine {
+                    text: String::new(),
+                    focus: true,
+                });
+            }
+        }
         self.drag_and_drop(ui);
         let ctx = ui.ctx().clone();
         self.dialogs(&ctx);

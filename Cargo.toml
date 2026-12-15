@@ -13,3 +13,8 @@ publish = false
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Optimize dependencies (regex, egui, ...) in debug builds and tests; mlog's own crates stay
+# quick to compile.
+[profile.dev.package."*"]
+opt-level = 2

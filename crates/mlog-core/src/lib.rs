@@ -9,7 +9,9 @@ pub mod decode;
 pub mod document;
 pub mod gzip;
 pub mod index;
+pub mod lineset;
 pub mod platform;
+pub mod search;
 pub mod source;
 pub mod view;
 

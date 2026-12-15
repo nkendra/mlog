@@ -10,6 +10,7 @@ use mlog_core::gzip::{self, JobEvent, Outcome};
 
 use crate::format;
 use crate::log_view::{LogViewState, MAX_LAYOUT_BYTES, Row, RowSource};
+use crate::search_ui::{FilteredRows, QuickFind, SearchState};
 
 /// How long a status message stays up.
 const MESSAGE_TIME: Duration = Duration::from_secs(4);
@@ -19,6 +20,9 @@ pub struct Tab {
     pub path: PathBuf,
     pub doc: Option<Document>,
     pub main: LogViewState,
+    pub filtered: LogViewState,
+    pub search: SearchState,
+    pub quick: QuickFind,
     /// The snapshot generation the views were set up for. A reload starts a new one.
     generation: u64,
     pub gunzip: Option<Gunzip>,
@@ -76,6 +80,9 @@ impl Tab {
             path,
             doc,
             main: LogViewState::focused(),
+            filtered: LogViewState::default(),
+            search: SearchState::default(),
+            quick: QuickFind::default(),
             generation: 0,
             gunzip,
             message: None,
@@ -102,16 +109,98 @@ impl Tab {
             .map(|(m, _)| m.as_str())
     }
 
-    /// Per-frame housekeeping: decompression events and reloads.
+    /// Per-frame housekeeping: decompression events, reloads, search progress and Quick Find
+    /// results.
     pub fn update(&mut self) {
         self.poll_gunzip();
-        if let Some(doc) = &self.doc {
-            let generation = doc.snapshot().generation;
-            if generation != self.generation {
-                self.generation = generation;
-                self.main.reset();
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        let snapshot = doc.snapshot();
+        if snapshot.generation != self.generation {
+            self.generation = snapshot.generation;
+            self.main.reset();
+            self.filtered.reset();
+        }
+        if let Some(session) = &mut self.search.session {
+            session.update(&snapshot);
+        }
+        if let Some(found) = self.quick.poll() {
+            match found {
+                Some(line) => {
+                    self.main.jump_to_row(line);
+                    self.main.want_focus = !self.quick.open;
+                }
+                None => {
+                    if let Some(status) = self.quick.status.clone() {
+                        self.set_message(status);
+                    }
+                }
             }
         }
+    }
+
+    /// The rows of the filtered view, when there is a search.
+    pub fn filtered_rows(&self) -> Option<FilteredRows> {
+        let results = self.search.results()?;
+        let snapshot = self.doc.as_ref()?.snapshot();
+        let (line_count, longest) = {
+            let index = snapshot.index.read().unwrap();
+            (index.len(), index.longest())
+        };
+        Some(FilteredRows {
+            snapshot,
+            results,
+            line_count,
+            longest,
+        })
+    }
+
+    /// File length, for progress.
+    pub fn file_len(&self) -> u64 {
+        self.doc.as_ref().map_or(0, |d| d.status().file_len)
+    }
+
+    /// Repeats Quick Find from the current line (`n`, `N`), or moves to the next search match
+    /// if there is no Quick Find text.
+    pub fn find_again(&mut self, forward: bool) {
+        let Some(doc) = &self.doc else { return };
+        let from = self.main.cursor.unwrap_or_else(|| {
+            if forward {
+                self.main.viewport.first_row().saturating_sub(1)
+            } else {
+                self.main.viewport.first_row()
+            }
+        });
+        if self.quick.matcher.is_some() || !self.quick.text.is_empty() {
+            self.quick
+                .start(doc.snapshot(), from, forward, self.notifier.clone());
+            return;
+        }
+        if let Some(results) = self.search.results() {
+            let found = if forward {
+                results.next_after(from)
+            } else {
+                results.prev_before(from)
+            };
+            match found {
+                Some(line) => self.main.jump_to_row(line),
+                None => self.set_message(if forward {
+                    "No more matches below"
+                } else {
+                    "No more matches above"
+                }),
+            }
+            return;
+        }
+        self.set_message("Nothing to find: press / to type text");
+    }
+
+    /// Finds `text` from the current line (`*`, `#`).
+    pub fn find_text(&mut self, text: String, forward: bool) {
+        self.quick.text = text;
+        self.quick.regex = false;
+        self.find_again(forward);
     }
 
     fn poll_gunzip(&mut self) {
@@ -296,5 +385,13 @@ impl RowSource for FileRows {
 
     fn row_for_line(&self, line: u64) -> u64 {
         line.min(self.count.saturating_sub(1))
+    }
+
+    fn line_count(&self) -> u64 {
+        self.count
+    }
+
+    fn last_line(&self) -> u64 {
+        self.count
     }
 }

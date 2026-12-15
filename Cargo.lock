@@ -2262,6 +2262,7 @@ dependencies = [
  "libc",
  "memchr",
  "proptest",
+ "regex",
  "tempfile",
 ]
 

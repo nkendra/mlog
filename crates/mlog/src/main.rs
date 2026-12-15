@@ -9,6 +9,7 @@ mod app;
 mod cli;
 mod format;
 mod log_view;
+mod search_ui;
 mod tab;
 #[cfg(test)]
 mod ui_tests;

@@ -14,7 +14,7 @@ and the internal packs repo happens alongside the milestone that needs it.
 | **M0 Foundations** | Done | S | Install Rust. Add eframe and egui; a window opens. CI on macOS. `mlog-gen` (logs, CSV, JSONL, nested XML; fictional; optional gzip). Criterion bench harness. `rg`, `grep` and `wc` baselines. | An empty window runs. `mlog-gen` produces a 5 GB log. Baselines are recorded in `benchmarks.md`. |
 | **M1 Big-file engine** | Done | M | Source: positional reads, block cache, change polling. Sparse `RecordIndex` with the newline scanner, incremental growth, truncation and rotation detection. UTF-8 and Latin-1. gzip v1. CLI `mlog index` and `mlog lines`. Property tests. Benchmarks. | Warm indexing runs at 5 GiB/s or more. Engine memory (index plus caches) for a 10 GB, 100M-line file stays under 100 MB. A random line fetched warm takes under 1 ms. A 2 GB `.gz` is readable while it decompresses. |
 | **M2 Main view** ★ | Done; review pending | M | `LogView` scroller. Line numbers. Horizontal scroll and long-line truncation. Keyboard navigation (arrows, PgUp/PgDn, Home/End, `j`/`k`/`g`/`G` with counts). Selection and copy. Open via dialog, CLI or drag-and-drop. Status bar with indexing progress. Follow mode. | A 10 GB file shows its first screen in under 200 ms and scrolls smoothly. Jump to line is instant. `tail -f` keeps up with a writer. **User review.** |
-| **M3 Search and filtered view v1** ★ | | L | `grep-searcher` spike, then the engine. Modes and options. Background, parallel, progressive, cancellable search. Filtered view with click-to-jump. In-line highlighting. Overview bar. Quick Find. Auto-refresh. Inline regex errors. Search history. | A literal search over 10 GB runs at close to `rg` speed. The UI keeps its frame rate. A new search cancels the old one in about 50 ms. **The view review sets the M5 backlog.** |
+| **M3 Search and filtered view v1** ★ | Done; review pending | L | `grep-searcher` spike, then the engine. Modes and options. Background, parallel, progressive, cancellable search. Filtered view with click-to-jump. In-line highlighting. Overview bar. Quick Find. Auto-refresh. Inline regex errors. Search history. | A literal search over 10 GB runs at close to `rg` speed. The UI keeps its frame rate. A new search cancels the old one in about 50 ms. **The view review sets the M5 backlog.** |
 | **M4 glogg parity, v0.1** | | L | Highlighters. Marks. Tabs. Recent files with positions. Settings (font, theme, density). Session restore. Encoding picker. macOS release build. | Used daily instead of glogg. Tag `v0.1.0`. |
 | **M5 View iteration** ★ | Ongoing | — | From the M3 feedback. Likely: filter stack, context lines, timestamps (go-to-time, histogram), multiple filtered views. | Agreed per iteration. |
 | **M6 XML objects and 3GPP pack** ★ | | L | Generic XML object index driven by pack rules, saved to the cache. Breadcrumb. Path search, plus class and attribute queries. Object tree. References. Detail pane. Pack discovery v1 (`[packs] paths`, `MLOG_PACK_PATH`, schema v1, `extends`, Packs settings page, `mlog packs list`, `check`, `add`, `update` and `init`, `docs/packs.md`). Create `nkendra/mlog-3gpp` with the bulk CM pack and fictional test files. | On a 20 GB bulk CM export, finding an object by DN pattern and jumping to it takes seconds. The breadcrumb shows the DN at the cursor. References are clickable. **User tests with real files.** |
@@ -85,6 +85,30 @@ real 56.6 GiB, 897M-line export. Notes:
   it.
 - A real file's index can exceed the 100 MB engine budget (128 MiB for 897M lines). Delta
   encoding would halve it; deferred until it matters.
+
+**2026-12-14, M3 done.** Results are in `benchmarks.md`. All three exit criteria are met.
+Notes:
+
+- The engine is our own chunked search on `regex::bytes`, not `grep-searcher` (D19): it beat
+  single-threaded `rg` on cached files and matched it on disk-bound ones, with identical
+  counts, so the spike wasn't needed.
+- Results are `LineSet`s (D20), so a search matching most of a billion-line file stays small.
+- Auto-refresh is always on: a search follows indexing and growth by searching only new data.
+  There is no toggle, since nothing is re-run.
+- Layout as in glogg: main view on top with the overview bar on its right, then the search bar,
+  then the filtered view in a resizable panel. Cmd+F focuses the search field; Up and Down in
+  it step through history (kept for the session; saved from M4).
+- Quick Find: `/` opens a find bar under the main view (fixed text, or regex with `.*`), Enter
+  and Shift+Enter find forward and backward, `n`/`N` repeat, and `*`/`#` find the selected text.
+  With no Quick Find text, `n`/`N` step through the search's matches.
+- `mlog search FILE PATTERN` (with `--count`, `-i`, `-v`, `-F`, `-W`) is the CLI form, used for
+  the benchmarks.
+- **For M6:** the 56.6 GiB export holds about 54M objects, an order of
+  magnitude more than the 4M objects the object-index estimate assumed. At 40 bytes per object
+  the index would need about 2 GB, so M6 needs a more compact, disk-backed design.
+- **Possible later improvement:** for a file larger than memory, a search started while
+  indexing reads the file again from disk (17 s plus 18 s for 56.6 GiB). Searching the chunks the
+  indexer has just read would make the first search nearly free.
 
 ## Risks
 

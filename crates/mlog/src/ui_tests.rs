@@ -249,6 +249,40 @@ fn follow_keeps_up_with_a_writer() {
     assert!(main.follow);
     assert!(main.viewport.at_end());
     assert_eq!(main.viewport.rows, 5000);
+
+    // A search keeps up with growth without being run again.
+    harness.state_mut().tabs_mut()[0].search.text = "line 9".into();
+    harness.state_mut().tabs_mut()[0].search.focus = true;
+    harness.run_steps(2);
+    press(&mut harness, Key::Enter);
+    settle_search(&mut harness);
+    // "line 9", "line 9x" and "line 9xx": 1 + 10 + 100.
+    assert_eq!(
+        harness.state().tabs()[0].search.results().unwrap().len(),
+        111
+    );
+    for i in 5000..10_000 {
+        writeln!(file, "line {i}").unwrap();
+    }
+    file.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        harness.step();
+        let found = harness.state().tabs()[0].search.results().unwrap().len();
+        // Plus "line 9xxx".
+        if found == 111 + 1000 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "search didn't follow growth: {found}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    harness.run_steps(2);
+    let main = &harness.state().tabs()[0].main;
+    assert!(main.viewport.at_end());
+    assert_eq!(main.viewport.rows, 10_000);
     screenshot(&mut harness, "follow-live");
 }
 
@@ -391,5 +425,169 @@ fn first_screen_latency() {
         first.as_secs_f64() * 1000.0,
         worst.as_secs_f64() * 1000.0,
         total.as_secs_f64() * 1000.0 / 50.0
+    );
+}
+
+/// Steps until the active search finishes.
+fn settle_search(harness: &mut Harness<'_, MlogApp>) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        harness.step();
+        let running = harness.state().tabs()[0]
+            .search
+            .session
+            .as_ref()
+            .is_some_and(|s| s.is_running());
+        if !running {
+            break;
+        }
+        assert!(Instant::now() < deadline, "search never finished");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    harness.run_steps(3);
+}
+
+#[test]
+fn search_fills_the_filtered_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sample_log(dir.path(), "app.log", 3_000_000);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let expected: Vec<u64> = text
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.contains("ERROR"))
+        .map(|(i, _)| i as u64)
+        .collect();
+    let mut harness = harness(vec![path]);
+    settle(&mut harness);
+
+    // Cmd+F, type, Enter.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    harness.run_steps(2);
+    type_text(&mut harness, "ERROR");
+    press(&mut harness, Key::Enter);
+    settle_search(&mut harness);
+    let results = harness.state().tabs()[0].search.results().unwrap();
+    assert_eq!(results.len(), expected.len() as u64);
+    assert_eq!(results.nth(0), Some(expected[0]));
+    screenshot(&mut harness, "search-results");
+
+    // Moving in the filtered view shows the line in the main view.
+    harness.state_mut().tabs_mut()[0].filtered.want_focus = true;
+    harness.run_steps(2);
+    type_text(&mut harness, "3j");
+    let tab = &harness.state().tabs()[0];
+    assert_eq!(tab.filtered.cursor, Some(2));
+    assert_eq!(tab.main.cursor, Some(expected[2]));
+    screenshot(&mut harness, "search-jump");
+
+    // An invalid pattern explains itself and keeps the old results.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    harness.run_steps(2);
+    type_text(&mut harness, "(");
+    harness.run_steps(2);
+    assert!(harness.state().tabs()[0].search.error.is_some());
+    screenshot(&mut harness, "search-error");
+}
+
+#[test]
+fn quick_find_and_repeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("q.log");
+    let mut text = String::new();
+    for i in 0..5000 {
+        text.push_str(&format!(
+            "line {i} {}\n",
+            if i % 700 == 3 { "needle" } else { "hay" }
+        ));
+    }
+    std::fs::write(&path, &text).unwrap();
+    let mut harness = harness(vec![path]);
+    settle(&mut harness);
+    type_text(&mut harness, "/");
+    assert!(harness.state().tabs()[0].quick.open);
+    type_text(&mut harness, "needle");
+    press(&mut harness, Key::Enter);
+    let wait_for = |harness: &mut Harness<'_, MlogApp>, line: u64| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while harness.state().tabs()[0].main.cursor != Some(line) {
+            assert!(Instant::now() < deadline, "never reached line {line}");
+            harness.step();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    wait_for(&mut harness, 3);
+    screenshot(&mut harness, "quick-find");
+    // Escape closes the bar; n and N repeat from the main view.
+    press(&mut harness, Key::Escape);
+    harness.run_steps(2);
+    assert!(!harness.state().tabs()[0].quick.open);
+    type_text(&mut harness, "n");
+    wait_for(&mut harness, 703);
+    type_text(&mut harness, "n");
+    wait_for(&mut harness, 1403);
+    type_text(&mut harness, "N");
+    wait_for(&mut harness, 703);
+}
+
+/// Frame times while a search runs over a big file: `MLOG_BIG_FILE=<path> MLOG_BIG_PATTERN=<p>
+/// cargo test --release -p mlog search_frame_times -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn search_frame_times() {
+    let Some(path) = std::env::var_os("MLOG_BIG_FILE") else {
+        return;
+    };
+    let pattern = std::env::var("MLOG_BIG_PATTERN").unwrap_or_else(|_| "ERROR".into());
+    let mut harness = harness(vec![PathBuf::from(path)]);
+    let t = Instant::now();
+    while harness.state().tabs()[0]
+        .doc
+        .as_ref()
+        .unwrap()
+        .status()
+        .indexing
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    eprintln!("indexed in {:.1} s", t.elapsed().as_secs_f64());
+    harness.step();
+    harness.state_mut().tabs_mut()[0].search.text = pattern;
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    harness.run_steps(2);
+    press(&mut harness, Key::Enter);
+    harness.state_mut().tabs_mut()[0].filtered.want_focus = true;
+    let started = Instant::now();
+    let (mut frames, mut worst, mut total) = (0u32, Duration::ZERO, Duration::ZERO);
+    loop {
+        // Scroll the filtered view as results arrive, as a user would.
+        if frames % 10 == 0 {
+            type_text(&mut harness, "20j");
+        }
+        let t = Instant::now();
+        harness.step();
+        let frame = t.elapsed();
+        worst = worst.max(frame);
+        total += frame;
+        frames += 1;
+        let running = harness.state().tabs()[0]
+            .search
+            .session
+            .as_ref()
+            .unwrap()
+            .is_running();
+        if !running {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    let results = harness.state().tabs()[0].search.results().unwrap();
+    screenshot(&mut harness, "big-search");
+    eprintln!(
+        "{} matches in {:.1} s; {frames} frames, mean {:.2} ms, worst {:.2} ms",
+        results.len(),
+        started.elapsed().as_secs_f64(),
+        total.as_secs_f64() * 1000.0 / f64::from(frames),
+        worst.as_secs_f64() * 1000.0
     );
 }

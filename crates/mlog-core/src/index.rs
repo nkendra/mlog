@@ -66,6 +66,41 @@ impl RecordIndex {
         self.longest
     }
 
+    /// Lines ended by a newline. An unterminated last line is not counted.
+    pub fn complete_lines(&self) -> u64 {
+        self.complete
+    }
+
+    /// Where the line after the last newline starts: the end of the complete lines.
+    pub fn complete_end(&self) -> u64 {
+        self.tail_start
+    }
+
+    /// The last checkpoint at or before byte `offset`: a line number and where it starts.
+    pub fn checkpoint_before(&self, offset: u64) -> (u64, u64) {
+        let k = self
+            .checkpoints
+            .partition_point(|&start| start <= offset)
+            .max(1)
+            - 1;
+        (k as u64 * CHECKPOINT_INTERVAL, self.checkpoints[k])
+    }
+
+    /// The first checkpoint after byte `offset`, if any.
+    pub fn checkpoint_after(&self, offset: u64) -> Option<(u64, u64)> {
+        let k = self.checkpoints.partition_point(|&start| start <= offset);
+        self.checkpoints
+            .get(k)
+            .map(|&start| (k as u64 * CHECKPOINT_INTERVAL, start))
+    }
+
+    /// The checkpoint for line `line` rounded down to a multiple of the interval: a line
+    /// number and where it starts.
+    pub fn checkpoint_for_line(&self, line: u64) -> (u64, u64) {
+        let k = ((line / CHECKPOINT_INTERVAL) as usize).min(self.checkpoints.len() - 1);
+        (k as u64 * CHECKPOINT_INTERVAL, self.checkpoints[k])
+    }
+
     /// Heap memory used by the index.
     pub fn memory_bytes(&self) -> usize {
         self.checkpoints.capacity() * std::mem::size_of::<u64>()

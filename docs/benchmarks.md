@@ -156,6 +156,60 @@ The index for a file this size is over the 100 MB engine budget, which was set f
 | Jump to line is instant | Under 5 ms per frame anywhere in a 56.6 GiB file, cold |
 | `tail -f` keeps up with a writer | Follow mode shows appended lines within one poll (250 ms); tested |
 
+## M3 results (2026-12-14)
+
+### Search, 5 GiB generated log, warm page cache
+
+`mlog search FILE --count PATTERN` (release build, 8 threads). Counts match the M0 `rg` and
+`grep` counts exactly. The `rg` times are the M0 baselines.
+
+| Pattern | Matches | mlog | `rg` |
+|---|---|---|---|
+| `ERROR` | 459,838 | 0.340 s, 14.7 GiB/s | 0.569 s, 8.8 GiB/s |
+| `-F 'connection refused'` | 115,263 | 0.329 s, 15.2 GiB/s | 0.566 s, 8.8 GiB/s |
+| `Timeout after [0-9]+ms` | 114,649 | 0.325 s, 15.4 GiB/s | 0.575 s, 8.7 GiB/s |
+| `-i 'CONNECTION REFUSED'` | 115,263 | 0.411 s, 12.2 GiB/s | 1.210 s, 4.1 GiB/s |
+| `-v INFO` (inverted) | 17,935,386 | 1.067 s, 4.7 GiB/s | — |
+| `.` (every line) | 48,556,060 | 2.441 s, 2.0 GiB/s | — |
+
+mlog searches its parts in parallel, which is why it beats single-threaded `rg` on a cached
+file. Patterns that match most lines are slower because each matching line costs a regex call.
+The index is built first (0.79 s here); `rg` needs none.
+
+### Search, the 56.6 GiB export (larger than memory)
+
+| Pattern | Matches | mlog | `rg` 15.1 |
+|---|---|---|---|
+| `-F`, an element tag on 1 line in 17 | 53,891,769 | 18.2 s, 3.1 GiB/s | 18.8 s, same count |
+
+Both run at the SSD's read speed; parallel reads don't go faster than one sequential stream on
+this disk. The 54M matches take 106 MiB as a `MatchSet` (about 2 bytes per match), against
+411 MiB as a `Vec<u64>`.
+
+### The GUI during a search
+
+`search_frame_times` (an ignored test) opens a file in the real app off-screen, starts a search
+and scrolls the filtered view while results arrive, timing every frame:
+
+| File | Matches | Frame time, mean | Frame time, worst |
+|---|---|---|---|
+| 5 GiB log, `ERROR` | 459,838 in 0.4 s | 0.93 ms | 2.11 ms |
+| 56.6 GiB export, an element tag | 53,891,769 in 18.4 s | 0.38 ms | 0.76 ms |
+
+### Cancelling
+
+`cancel_latency` (an ignored test) starts a search with no matches, cancels it after 200 ms and
+times until every thread has stopped, 10 times: worst 1.8 ms on the cached 5 GiB log, and
+10.8 ms on the 56.6 GiB export read from disk.
+
+### M3 exit criteria
+
+| Criterion | Result |
+|---|---|
+| A literal search over 10 GB runs at close to `rg` speed | Faster than `rg` when cached (15 vs 9 GiB/s); the same when disk-bound |
+| The UI keeps its frame rate | Under 2.2 ms per frame while searching, with 54M results arriving |
+| A new search cancels the old one in about 50 ms | 2 to 11 ms |
+
 ## Reproducing
 
 ```sh

@@ -9,8 +9,10 @@ use std::time::{Duration, Instant};
 
 use clap::Subcommand;
 use mlog_core::decode;
+use mlog_core::document::{Document, DocumentOptions};
 use mlog_core::gzip;
 use mlog_core::index::{self, Extended, RecordIndex};
+use mlog_core::search;
 use mlog_core::source::Source;
 
 #[derive(Subcommand)]
@@ -28,6 +30,29 @@ pub enum Command {
         /// Cut lines longer than this many bytes.
         #[arg(long, default_value_t = 4096)]
         max_bytes: usize,
+    },
+    /// Search a file and print matching lines with their line numbers, or just count them.
+    Search {
+        file: PathBuf,
+        pattern: String,
+        /// Print only the number of matching lines, and timings.
+        #[arg(short, long)]
+        count: bool,
+        /// Ignore case.
+        #[arg(short, long)]
+        ignore_case: bool,
+        /// Select lines that don't match.
+        #[arg(short = 'v', long)]
+        invert: bool,
+        /// Treat the pattern as a fixed string.
+        #[arg(short = 'F', long, conflicts_with = "wildcard")]
+        fixed: bool,
+        /// Treat the pattern as a wildcard (`*`, `?`, `[...]`).
+        #[arg(short = 'W', long)]
+        wildcard: bool,
+        /// Print at most this many lines.
+        #[arg(long, default_value_t = 1000)]
+        max: u64,
     },
     /// Decompress a .gz file to a visible file next to it (or to --out), via a .partial file.
     Gunzip {
@@ -52,6 +77,31 @@ pub fn run(command: Command) -> ExitCode {
             max_bytes,
         } => print_lines(&file, first, count, max_bytes),
         Command::Gunzip { file, out, force } => gunzip(&file, out, force),
+        Command::Search {
+            file,
+            pattern,
+            count,
+            ignore_case,
+            invert,
+            fixed,
+            wildcard,
+            max,
+        } => {
+            let mode = if fixed {
+                search::Mode::Fixed
+            } else if wildcard {
+                search::Mode::Wildcard
+            } else {
+                search::Mode::Regex
+            };
+            let query = search::Query {
+                pattern,
+                mode,
+                ignore_case,
+                invert,
+            };
+            search_file(&file, &query, count, max)
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -116,6 +166,70 @@ fn index_file(path: &Path) -> io::Result<()> {
         "time:          {seconds:.3} s ({:.2} GiB/s)",
         gib / seconds.max(f64::EPSILON)
     )?;
+    Ok(())
+}
+
+fn search_file(path: &Path, query: &search::Query, count_only: bool, max: u64) -> io::Result<()> {
+    let matcher = search::Matcher::new(query).map_err(io::Error::other)?;
+    open_plain(path)?;
+    let started = Instant::now();
+    let doc = Document::open(path, DocumentOptions::default(), std::sync::Arc::new(|| {}))?;
+    while doc.status().indexing {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let indexed = started.elapsed().as_secs_f64();
+    let snapshot = doc.snapshot();
+    let len = snapshot.index.read().unwrap().scanned_to();
+    let searching = Instant::now();
+    let mut session =
+        search::Session::new(std::sync::Arc::new(matcher), std::sync::Arc::new(|| {}));
+    loop {
+        session.update(&snapshot);
+        if !session.is_running() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    if let Some(err) = session.error() {
+        return Err(io::Error::other(err.to_string()));
+    }
+    let searched = searching.elapsed().as_secs_f64();
+    let results = session.results();
+    let mut out = io::stdout().lock();
+    if count_only {
+        let gib = len as f64 / (1u64 << 30) as f64;
+        writeln!(out, "matches:       {}", results.len())?;
+        writeln!(
+            out,
+            "index:         {indexed:.3} s ({:.2} GiB/s)",
+            gib / indexed.max(f64::EPSILON)
+        )?;
+        writeln!(
+            out,
+            "search:        {searched:.3} s ({:.2} GiB/s)",
+            gib / searched.max(f64::EPSILON)
+        )?;
+        writeln!(
+            out,
+            "result memory: {:.1} MiB",
+            results.memory_bytes() as f64 / (1 << 20) as f64
+        )?;
+        return Ok(());
+    }
+    let shown = results.len().min(max);
+    let width = results
+        .nth(shown.saturating_sub(1))
+        .map_or(1, |l| (l + 1).max(1).ilog10() as usize + 1);
+    for i in 0..shown {
+        let line = results.nth(i).unwrap();
+        for l in snapshot.lines(line, 1, 4096)? {
+            let marker = if l.truncated { " [...]" } else { "" };
+            writeln!(out, "{:>width$}  {}{marker}", line + 1, l.text)?;
+        }
+    }
+    if results.len() > shown {
+        eprintln!("({} more; use --max to show more)", results.len() - shown);
+    }
     Ok(())
 }
 
