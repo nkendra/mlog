@@ -754,7 +754,7 @@ where
 /// [`pass`], handing each finished part's state to `done(part, state)` on its thread. Parts
 /// are numbered from 0 in file order; the states `done` returns are kept.
 #[allow(clippy::too_many_arguments)]
-fn pass_with<S, F, G, D>(
+pub(crate) fn pass_with<S, F, G, D>(
     snapshot: &Snapshot,
     records: &Records,
     from: u64,

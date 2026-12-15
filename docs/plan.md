@@ -307,6 +307,16 @@ object table, column statistics and Claude's `query_table` and `table_stats` wor
 object. A 1 GB XML log of 5.5M events indexes in 1.4 s; a filter over every event takes 2.3 s,
 and its count matches awk's over the source lines.
 
+**2026-12-15, JSON Lines structure profiles (P1).** `mlog profile FILE` and the MCP tool
+`structure_profile` read every line (JSON objects, or JSON at the end of a log line) and list
+each key path: how many lines have it, against the lines that have its parent; its types,
+with the first line of each; number ranges with the lines of the minimum and maximum; and the
+commonest values. Keys that are rare (under 1%), sometimes missing (90% or more) or of mixed
+types are flagged. Memory is bounded (1,000 key paths, 1,000 values each). The 1 GiB
+generated file (4.2M lines) takes 0.8 s, and all four kinds of planted oddity are found with
+the counts and first lines Python finds. Outliers are left to the minimum and maximum and
+their lines; a GUI view is not done.
+
 ## Risks
 
 | Risk | Mitigation |

@@ -23,6 +23,12 @@ gigabytes, so never try to read one whole: ask mlog for summaries, then read a f
    before? Then **`search`** for ids, hosts or users that appear there, to follow one request
    or session through the file.
 5. Compare with normal behaviour: search for the same operation when it succeeded.
+6. For **JSON Lines** (or logs whose lines end with a JSON object), **`structure_profile`**
+   with `flagged` shows the oddities in one call: keys that are rare, sometimes missing, or of
+   mixed types (a `status` that is usually a number but sometimes a string), with the first
+   line of each, and the lines of each number's minimum and maximum. Read those lines with
+   `read_lines`. Without `flagged`, it lists every key path with its values: a quick map of
+   what the records hold. A CSV file is a table: `table_stats` and `query_table`.
 
 ## Reporting
 

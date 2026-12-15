@@ -14,6 +14,7 @@ pub mod findings;
 pub mod gzip;
 pub mod highlight;
 pub mod index;
+pub mod jsonl;
 pub mod lineset;
 pub mod marks;
 pub mod object_table;

@@ -31,7 +31,7 @@ It also fixes glogg's known gaps (dark mode, tabs, native Apple Silicon builds, 
 watching) and goes further:
 
 - gzip-compressed logs opened directly.
-- CSV and TSV files as sortable, filterable tables.
+- CSV and TSV files, and XML records, as sortable, filterable tables with column statistics.
 - Nested XML and JSON: object paths, parent/child navigation, structure profiles.
 - Packs and plugins that add domain knowledge (formats, rules, checks) without changing mlog.
 - Optional Claude integration through MCP, off by default, for triaging errors and reviewing
@@ -98,6 +98,7 @@ mlog table data.csv 1000 20   # a CSV or TSV as a table: dialect, row count, row
 mlog table data.csv --where 'status = DOWN' --sort value --desc   # filter and sort
 mlog table export.xml --class Cell --where 'maxPower > 40'         # an XML class as a table
 mlog table data.csv --stats status,region   # column statistics: counts, range, common values
+mlog profile events.jsonl --flagged         # JSON Lines: rare, missing and mixed-type keys
 mlog replace app.log 'user=([a-z]+)' 'user=<$1>' --dry-run --show 5  # find and replace (or --redact ip)
 mlog plugins list             # the packs' plugins and tools, and whether each is trusted
 mlog plugins run FILE ANALYZER   # run a pack's analyzer; findings go to the findings panel
@@ -131,7 +132,8 @@ confirmation. A 10 GB log takes about 16 s, and the output matches `sed`. See
 ## Claude
 
 mlog can answer Claude Code's questions about a file through MCP tools: search, count, read
-lines, summarise errors, and look up and profile XML objects. Claude never gets a whole file:
+lines, summarise errors, look up and profile XML objects, query and count tables, and map
+the structure of JSON Lines. Claude never gets a whole file:
 each answer is at most about 20 KB, IP and email addresses, MAC addresses and tokens are
 replaced by pseudonyms, and every call is logged. What Claude finds appears in mlog's findings
 panel. It's off until you turn it on:

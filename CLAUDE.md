@@ -63,6 +63,7 @@ cargo run --release -p mlog -- check FILE           # object checks; --pack DIR,
 cargo run --release -p mlog -- table FILE 1 20      # CSV/TSV rows; -d, --no-header, --where F, --sort C
 cargo run --release -p mlog -- table FILE --class C # an XML class's objects as a table
 cargo run --release -p mlog -- table FILE --stats   # column statistics; --stats a,b, --top N
+cargo run --release -p mlog -- profile FILE         # JSON Lines key paths and oddities; --flagged
 cargo run --release -p mlog -- replace FILE PAT REP # find and replace into FILE.replaced; --redact, -n
 cargo run --release -p mlog -- packs list           # pack folders and packs; `packs check DIR`
 cargo run --release -p mlog -- plugins test DIR FILE  # run a pack's analyzers; list|trust|run

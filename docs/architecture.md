@@ -226,7 +226,9 @@ Dependencies point one way: `mlog` → `mlog-ai` → `mlog-core`. Nothing depend
 - **`formats`:**
   - pretty trees for JSON (`serde_json`) and XML (`quick-xml`), including payloads embedded in
     log lines;
-  - JSON Lines structure profiles: key-path frequencies, outliers, type inconsistencies;
+  - JSON Lines structure profiles (`jsonl`, done): key-path presence, types, ranges with the
+    lines of the extremes, common values, and rare, missing and mixed-type keys, from one
+    parallel pass that walks each line's JSON without building a tree;
   - error-template mining, which masks numbers, hex, UUIDs, IPs, paths and quoted strings, then
     groups and counts.
 - **`timestamps`:** sniff common formats, or take one from a pack. Used for go-to-time (binary
@@ -546,7 +548,7 @@ Lines count from 1. Everything except findings and marks is read-only. Answers a
 | `add_finding`, `add_mark`, `list_findings` | Annotation only: the findings store, which the GUI shows. |
 | `run_checks` | XML: the built-in and pack checks, counts per check with examples; the results are kept for later calls. |
 | `run_analyzer` | Runs one of the pack's analyzers (`file_info` lists them) if the user has trusted its plugin; returns the redacted summary and the number of findings, which `list_findings` returns. |
-| Later | `structure_profile` for JSON Lines. |
+| `structure_profile` | JSON Lines, or JSON at the end of log lines: every key path with presence (against the lines that have its parent), types with the first line of each, number ranges with the lines of the minimum and maximum, common values, and flags (rare, sometimes missing, mixed types). Every line, once; cached until the file grows. |
 
 ### 9.3 Path A: MCP for Claude Code (M7)
 

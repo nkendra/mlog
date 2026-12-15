@@ -398,6 +398,13 @@ page cache.
 | sort the 6,531 by `time` | 0.03 s |
 | `--stats level,component` | 2.5 s |
 
+## JSON Lines structure profile (2026-12-15)
+
+`mlog profile FILE` (release build) on `mlog-gen jsonl --size 1G` (4,160,423 lines, 30 key
+paths), file in the page cache: 0.78 s, about 1.3 GiB/s. The counts of the planted records
+(1,073 without `user`, 1,067 with deep nesting, 985 with an extra key, 1,060 with `status` as
+a string, the first at line 1,221) match a Python `json` scan.
+
 ## M12 find and replace (2026-12-15)
 
 `mlog replace` (release build) on a generated 10 GiB log (97M lines), in the page cache.

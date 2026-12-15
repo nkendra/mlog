@@ -59,27 +59,40 @@ pub fn percent(done: u64, total: u64) -> String {
     }
 }
 
-/// A number from a table: whole numbers with separators (`"1,234"`), others with up to four
-/// decimals (`"13.5"`), tiny ones in exponent form.
+/// A number from a table, with separators: whole numbers as they are (`"1,234"`), others with
+/// up to four decimals (`"4,609.6538"`), tiny ones in exponent form.
 pub fn number(v: f64) -> String {
-    if v.fract() == 0.0 && v.abs() < 1e15 {
-        let sign = if v < 0.0 { "-" } else { "" };
+    if v.abs() >= 1e15 || !v.is_finite() {
+        return format!("{v:e}");
+    }
+    let sign = if v < 0.0 { "-" } else { "" };
+    if v.fract() == 0.0 {
         return format!("{sign}{}", count(v.abs() as u64));
     }
-    let fixed = format!("{v:.4}");
+    let fixed = format!("{:.4}", v.abs());
     let fixed = fixed.trim_end_matches('0').trim_end_matches('.');
-    if fixed == "0" || fixed == "-0" {
+    if fixed == "0" {
         return format!("{v:.3e}");
     }
-    fixed.to_string()
+    let (whole, decimals) = fixed.split_once('.').unwrap_or((fixed, ""));
+    let whole = count(whole.parse().unwrap_or(0));
+    if decimals.is_empty() {
+        format!("{sign}{whole}")
+    } else {
+        format!("{sign}{whole}.{decimals}")
+    }
 }
 
-/// `n` as a share of `total`, with one decimal: `"30.0%"`.
+/// `n` as a share of `total`, with one decimal: `"30.0%"`; `"<0.1%"` for a little.
 pub fn share(n: u64, total: u64) -> String {
     if total == 0 {
         return "0%".into();
     }
-    format!("{:.1}%", n as f64 * 100.0 / total as f64)
+    let p = n as f64 * 100.0 / total as f64;
+    if n > 0 && p < 0.05 {
+        return "<0.1%".into();
+    }
+    format!("{p:.1}%")
 }
 
 #[cfg(test)]
@@ -109,6 +122,11 @@ mod tests {
         assert_eq!(number(13.5), "13.5");
         assert_eq!(number(2.0 / 3.0), "0.6667");
         assert_eq!(number(0.00001), "1.000e-5");
+        assert_eq!(number(4609.65381), "4,609.6538");
+        assert_eq!(number(-10735361.5), "-10,735,361.5");
+        assert_eq!(number(2.99999), "3");
+        assert_eq!(share(1, 4000), "<0.1%");
+        assert_eq!(share(0, 4000), "0.0%");
         assert_eq!(share(3, 10), "30.0%");
         assert_eq!(share(1, 0), "0%");
     }

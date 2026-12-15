@@ -23,6 +23,7 @@ use crate::decode;
 use crate::document::{Document, DocumentOptions, Snapshot, Status};
 use crate::findings::{self, Finding, Kind, Severity};
 use crate::gzip;
+use crate::jsonl;
 use crate::lineset::LineSet;
 use crate::object_table::{self, ObjectTable};
 use crate::objects::{self, Object, ObjectIndex, PathQuery, Progress, Rules};
@@ -99,6 +100,8 @@ struct OpenFile {
     table: Mutex<Option<TableState>>,
     /// The last checks run.
     checks: Mutex<Option<Arc<checks::Report>>>,
+    /// The last JSON structure profile, the bytes it covered, and how long it took.
+    profile: Mutex<Option<(u64, Arc<jsonl::Profile>, f64)>>,
     /// Recent complete searches, newest last.
     searches: Mutex<Vec<(Query, MatchSet)>>,
 }
@@ -306,6 +309,27 @@ pub struct TablePage {
     pub total: u64,
     pub matching: u64,
     /// Pass as `offset` for the next page.
+    pub next_offset: Option<u64>,
+}
+
+/// A JSON Lines file's structure: its key paths, a page at a time.
+#[derive(Debug, Serialize)]
+pub struct ProfileAnswer {
+    pub lines: u64,
+    /// Lines that are a JSON object, or end with one (`embedded`).
+    pub objects: u64,
+    pub embedded: u64,
+    pub blank: u64,
+    pub not_json: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_not_json_line: Option<u64>,
+    /// Key paths found, and values under further key paths that weren't profiled.
+    pub key_paths: u64,
+    pub untracked: u64,
+    pub seconds: f64,
+    /// Key paths in text order (`a.b`, `items[].price`). `lines` have the key, of
+    /// `parent_lines` that have the object it's in. Lines count from 1.
+    pub keys: Vec<jsonl::KeyProfile>,
     pub next_offset: Option<u64>,
 }
 
@@ -565,6 +589,7 @@ impl Workspace {
             class_objects: Mutex::default(),
             table: Mutex::default(),
             checks: Mutex::default(),
+            profile: Mutex::default(),
             searches: Mutex::default(),
         }
     }
@@ -1509,6 +1534,91 @@ impl Workspace {
         })
     }
 
+    /// The structure of a JSON Lines file, or of JSON at the end of log lines: each key path,
+    /// how many lines have it, its types, values and range, and flags for keys that are rare,
+    /// sometimes missing or of mixed types. Reads every line the first time; later pages and
+    /// calls reuse the result until the file grows. With `flagged`, only flagged key paths.
+    pub fn structure_profile(
+        &self,
+        path: &str,
+        flagged: bool,
+        offset: u64,
+        limit: usize,
+    ) -> Result<ProfileAnswer> {
+        let f = self.file(path)?;
+        if f.doc.status().indexing {
+            return Err("The file is still being indexed; try again in a little while".into());
+        }
+        let snapshot = f.doc.snapshot();
+        let len = snapshot.index.read().unwrap().scanned_to();
+        let cached = f
+            .profile
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|(l, _, _)| *l == len);
+        let (profile, seconds) = match cached {
+            Some((_, p, s)) => (p, s),
+            None => {
+                let started = Instant::now();
+                let p =
+                    jsonl::profile(&snapshot, &ScanProgress::default(), &AtomicBool::new(false))
+                        .map_err(|e| format!("Can't profile the file: {e}"))?;
+                let p = Arc::new(p);
+                let s = started.elapsed().as_secs_f64();
+                *f.profile.lock().unwrap() = Some((len, p.clone(), s));
+                (p, s)
+            }
+        };
+        if profile.objects == 0 {
+            return Err(format!(
+                "No line of {} is a JSON object, or ends with one",
+                f.path.display()
+            ));
+        }
+        let limits = &self.options.limits;
+        let wanted: Vec<&jsonl::KeyProfile> = profile
+            .keys
+            .iter()
+            .filter(|k| !flagged || !k.flags.is_empty())
+            .collect();
+        let mut keys = Vec::new();
+        let mut bytes = 0;
+        let max = limit.clamp(1, limits.max_items.max(1));
+        for k in wanted.iter().skip(offset as usize) {
+            if keys.len() >= max || (bytes > limits.max_bytes && !keys.is_empty()) {
+                break;
+            }
+            let mut k = (*k).clone();
+            k.first_line += 1;
+            for t in &mut k.types {
+                t.first_line += 1;
+            }
+            for m in [&mut k.min, &mut k.max].into_iter().flatten() {
+                m.line += 1;
+            }
+            for (v, _) in &mut k.top {
+                *v = self.redact(&cut(v, 200));
+            }
+            bytes += serde_json::to_string(&k).map_or(0, |t| t.len());
+            keys.push(k);
+        }
+        let shown = offset + keys.len() as u64;
+        Ok(ProfileAnswer {
+            lines: profile.lines,
+            objects: profile.objects,
+            embedded: profile.embedded,
+            blank: profile.blank,
+            not_json: profile.not_json,
+            first_not_json_line: profile.first_not_json.map(|l| l + 1),
+            key_paths: profile.keys.len() as u64,
+            untracked: profile.untracked,
+            seconds,
+            keys,
+            next_offset: (shown < wanted.len() as u64).then_some(shown),
+        })
+    }
+
     /// The file's table for `class` (none for CSV or TSV), opened if it isn't already.
     fn table_state<'s>(
         &self,
@@ -2421,6 +2531,62 @@ mod tests {
         let info = ws.file_info(p).unwrap();
         assert_eq!(info.objects, Some(16));
         assert!(info.xml);
+    }
+
+    #[test]
+    fn json_lines_structure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let mut text = String::new();
+        for i in 0..300 {
+            let status = if i == 120 {
+                "\"500\"".to_string()
+            } else {
+                "200".to_string()
+            };
+            text.push_str(&format!(
+                "{{\"seq\": {i}, \"status\": {status}, \"client\": \"10.0.0.{}\"}}\n",
+                i % 2
+            ));
+        }
+        std::fs::write(&path, &text).unwrap();
+        let ws = workspace(dir.path(), Packs::default());
+        let p = path.to_str().unwrap();
+        let all = ws.structure_profile(p, false, 0, 50).unwrap();
+        assert_eq!((all.lines, all.objects, all.key_paths), (300, 300, 3));
+        let paths: Vec<&str> = all.keys.iter().map(|k| k.path.as_str()).collect();
+        assert_eq!(paths, ["client", "seq", "status"]);
+        // Values redacted, lines from 1.
+        let client = &all.keys[0];
+        assert_eq!(client.top.len(), 2);
+        assert!(
+            client.top.iter().all(|(v, _)| !v.contains("10.0.0")),
+            "{:?}",
+            client.top
+        );
+        let seq = &all.keys[1];
+        assert_eq!(seq.max.unwrap().line, 300);
+        let flagged = ws.structure_profile(p, true, 0, 50).unwrap();
+        assert_eq!(flagged.keys.len(), 1);
+        let status = &flagged.keys[0];
+        assert_eq!(status.flags, ["mixed types"]);
+        let string = status
+            .types
+            .iter()
+            .find(|t| t.kind == jsonl::JsonType::String)
+            .unwrap();
+        assert_eq!((string.count, string.first_line), (1, 121));
+        // Pages.
+        let page = ws.structure_profile(p, false, 1, 1).unwrap();
+        assert_eq!(page.keys[0].path, "seq");
+        assert_eq!(page.next_offset, Some(2));
+        // Not JSON.
+        let log = dir.path().join("app.log");
+        std::fs::write(&log, "plain text\nmore\n").unwrap();
+        assert!(
+            ws.structure_profile(log.to_str().unwrap(), false, 0, 5)
+                .is_err()
+        );
     }
 
     #[test]

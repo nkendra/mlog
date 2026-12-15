@@ -149,6 +149,15 @@ pub enum Command {
         #[arg(long, default_value_t = 5, requires = "stats")]
         top: usize,
     },
+    /// The structure of a JSON Lines file (or of JSON at the end of log lines): each key path,
+    /// how many lines have it, its types and values, and which keys are rare, sometimes
+    /// missing or of mixed types.
+    Profile {
+        file: PathBuf,
+        /// Only key paths with a flag (rare, sometimes missing, mixed types).
+        #[arg(long)]
+        flagged: bool,
+    },
     /// Packs: list the ones mlog finds, or check one.
     Packs {
         #[command(subcommand)]
@@ -277,6 +286,7 @@ pub fn run(command: Command) -> ExitCode {
             rebuild,
         } => objects_cmd(&file, pack, find, anchored, ignore_case, at, max, rebuild),
         Command::Packs { command } => packs_cmd(command),
+        Command::Profile { file, flagged } => profile_cmd(&file, flagged),
         Command::Plugins { command } => plugins_cmd(command),
         Command::Check {
             file,
@@ -446,6 +456,134 @@ fn open_plain(path: &Path) -> io::Result<Source> {
         )));
     }
     Source::open(path)
+}
+
+/// `mlog profile FILE`: a JSON Lines structure profile.
+fn profile_cmd(path: &Path, flagged: bool) -> io::Result<()> {
+    use mlog_core::document::{Document, DocumentOptions};
+    use mlog_core::jsonl::{self, JsonType};
+    open_plain(path)?;
+    let started = Instant::now();
+    let doc = Document::open(path, DocumentOptions::default(), std::sync::Arc::new(|| {}))?;
+    while doc.status().indexing {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let lines_seconds = started.elapsed().as_secs_f64();
+    let started = Instant::now();
+    let p = jsonl::profile(
+        &doc.snapshot(),
+        &mlog_core::table::ScanProgress::default(),
+        &AtomicBool::new(false),
+    )?;
+    let mut out = io::stdout().lock();
+    let line_no = |l: u64| format::count(l + 1);
+    writeln!(
+        out,
+        "lines:    {} (indexed in {lines_seconds:.2} s), profiled in {:.2} s",
+        format::count(p.lines),
+        started.elapsed().as_secs_f64()
+    )?;
+    let mut what = format!("{} JSON objects", format::count(p.objects));
+    if p.embedded > 0 {
+        what.push_str(&format!(
+            ", {} of them at the end of a line of text",
+            format::count(p.embedded)
+        ));
+    }
+    if p.blank > 0 {
+        what.push_str(&format!("; {} blank", format::count(p.blank)));
+    }
+    if let Some(first) = p.first_not_json {
+        what.push_str(&format!(
+            "; {} not JSON (the first at line {})",
+            format::count(p.not_json),
+            line_no(first)
+        ));
+    }
+    writeln!(out, "objects:  {what}")?;
+    let mut keys = format!("{} key paths", format::count(p.keys.len() as u64));
+    if p.untracked > 0 {
+        keys.push_str(&format!(
+            "; {} values under further keys not profiled (keys that are data, such as ids?)",
+            format::count(p.untracked)
+        ));
+    }
+    writeln!(out, "keys:     {keys}")?;
+    let name = |t: JsonType| match t {
+        JsonType::Object => "object",
+        JsonType::Array => "array",
+        JsonType::String => "string",
+        JsonType::Number => "number",
+        JsonType::Bool => "bool",
+        JsonType::Null => "null",
+    };
+    for k in &p.keys {
+        if flagged && k.flags.is_empty() {
+            continue;
+        }
+        writeln!(out)?;
+        let mut head = format!(
+            "{}: in {} of {} lines ({})",
+            k.path,
+            format::count(k.lines),
+            format::count(k.parent_lines),
+            format::share(k.lines, k.parent_lines.max(k.lines))
+        );
+        if !k.flags.is_empty() {
+            head.push_str(&format!("  [{}]", k.flags.join(", ")));
+        }
+        writeln!(out, "{head}")?;
+        let types: Vec<String> = k
+            .types
+            .iter()
+            .map(|t| {
+                if k.types.len() == 1 {
+                    name(t.kind).to_string()
+                } else {
+                    format!(
+                        "{} {} (first at line {})",
+                        name(t.kind),
+                        format::count(t.count),
+                        line_no(t.first_line)
+                    )
+                }
+            })
+            .collect();
+        writeln!(out, "    {}", types.join(", "))?;
+        if let (Some(min), Some(max), Some(mean)) = (k.min, k.max, k.mean) {
+            writeln!(
+                out,
+                "    min {} (line {})  max {} (line {})  mean {}",
+                format::number(min.value),
+                line_no(min.line),
+                format::number(max.value),
+                line_no(max.line),
+                format::number(mean)
+            )?;
+        }
+        match k.distinct {
+            Some(n) if n > 0 => {
+                let top: Vec<String> = k
+                    .top
+                    .iter()
+                    .map(|(v, c)| format!("{} ×{}", short(v, 30), format::count(*c)))
+                    .collect();
+                writeln!(
+                    out,
+                    "    {} different: {}",
+                    format::count(n),
+                    top.join(", ")
+                )?;
+            }
+            _ if k.many_values => writeln!(
+                out,
+                "    more than {} different values",
+                format::count(jsonl::MAX_VALUES as u64)
+            )?,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn index_file(path: &Path) -> io::Result<()> {
