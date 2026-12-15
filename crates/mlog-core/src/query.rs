@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::checks;
 use crate::decode;
-use crate::document::{Document, DocumentOptions, Snapshot};
+use crate::document::{Document, DocumentOptions, Snapshot, Status};
 use crate::findings::{self, Finding, Kind, Severity};
 use crate::gzip;
 use crate::objects::{self, Object, ObjectIndex, PathQuery, Progress, Rules};
@@ -37,6 +37,17 @@ pub struct Limits {
     pub max_line: usize,
     /// Most items in one list.
     pub max_items: usize,
+}
+
+impl Limits {
+    /// For plugins on the user's own machine: pages of up to 100,000 items, 64 MiB answers.
+    pub fn for_plugins() -> Limits {
+        Limits {
+            max_bytes: 64 << 20,
+            max_line: 1 << 20,
+            max_items: 100_000,
+        }
+    }
 }
 
 impl Default for Limits {
@@ -66,12 +77,13 @@ pub struct Options {
 pub struct Workspace {
     options: Options,
     redactor: Redactor,
-    files: Mutex<HashMap<PathBuf, Arc<OpenFile>>>,
+    /// Shared with the workspace `for_plugins` makes.
+    files: Arc<Mutex<HashMap<PathBuf, Arc<OpenFile>>>>,
 }
 
 struct OpenFile {
     path: PathBuf,
-    doc: Document,
+    doc: FileLines,
     pack: Option<Pack>,
     xml_like: bool,
     objects: Mutex<Option<Arc<ObjectIndex>>>,
@@ -80,6 +92,34 @@ struct OpenFile {
     checks: Mutex<Option<Arc<checks::Report>>>,
     /// Recent complete searches, newest last.
     searches: Mutex<Vec<(Query, MatchSet)>>,
+}
+
+/// Where an open file's lines come from.
+enum FileLines {
+    /// A document the workspace opened, indexed in the background.
+    Open(Document),
+    /// A snapshot the app already has, with every line indexed.
+    Fixed(Arc<Snapshot>),
+}
+
+impl FileLines {
+    fn snapshot(&self) -> Arc<Snapshot> {
+        match self {
+            FileLines::Open(d) => d.snapshot(),
+            FileLines::Fixed(s) => s.clone(),
+        }
+    }
+
+    fn status(&self) -> Status {
+        match self {
+            FileLines::Open(d) => d.status(),
+            FileLines::Fixed(s) => Status {
+                file_len: s.source.len().unwrap_or(0),
+                indexing: false,
+                event: None,
+            },
+        }
+    }
 }
 
 const SEARCH_CACHE: usize = 4;
@@ -122,6 +162,17 @@ pub struct PackInfo {
     pub name: String,
     /// A Claude Code skill that knows this format.
     pub skill: Option<String>,
+    /// Analyzers the pack's plugins offer (run_analyzer).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub analyzers: Vec<AnalyzerInfo>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AnalyzerInfo {
+    pub name: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -195,6 +246,16 @@ pub struct Template {
     pub first_line: u64,
     pub last_line: u64,
     pub example: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Table {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    /// Pass as `after` for the next page.
+    pub next: Option<u32>,
+    /// Objects of the class in the file.
+    pub total: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -326,8 +387,37 @@ impl Workspace {
         Ok(Workspace {
             options,
             redactor,
-            files: Mutex::default(),
+            files: Arc::default(),
         })
+    }
+
+    /// A workspace for plugins on the user's machine, sharing this one's open files and
+    /// indexes: with no redaction and large pages.
+    pub fn for_plugins(&self) -> Workspace {
+        let options = Options {
+            packs: self.options.packs.clone(),
+            objects_cache: self.options.objects_cache.clone(),
+            findings: self.options.findings.clone(),
+            redact: RedactSettings::none(),
+            limits: Limits::for_plugins(),
+            index_wait: self.options.index_wait.max(Duration::from_secs(3600)),
+            known_files: self.options.known_files.clone(),
+        };
+        Workspace {
+            redactor: Redactor::new(&options.redact).expect("no redaction"),
+            options,
+            files: self.files.clone(),
+        }
+    }
+
+    /// The pack mlog chose for `path`.
+    pub fn pack_of(&self, path: &str) -> Result<Option<Pack>> {
+        Ok(self.file(path)?.pack.clone())
+    }
+
+    /// `text` with values replaced by pseudonyms, as in answers.
+    pub fn redact_text(&self, text: &str) -> String {
+        self.redact(text)
     }
 
     pub fn limits(&self) -> &Limits {
@@ -376,6 +466,20 @@ impl Workspace {
         }
         let doc = Document::open(path, DocumentOptions::default(), Arc::new(|| {}))
             .map_err(|e| format!("Can't open {}: {e}", path.display()))?;
+        Ok(self.open_with(path, FileLines::Open(doc)))
+    }
+
+    /// Uses `snapshot`, which the app already has with every line indexed, for `path`, rather
+    /// than opening and indexing it again.
+    pub fn adopt(&self, path: &Path, snapshot: Arc<Snapshot>) -> Result<()> {
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|e| format!("Can't open {}: {e}", path.display()))?;
+        let file = Arc::new(self.open_with(&canonical, FileLines::Fixed(snapshot)));
+        self.files.lock().unwrap().insert(canonical, file);
+        Ok(())
+    }
+
+    fn open_with(&self, path: &Path, doc: FileLines) -> OpenFile {
         let mut sample = vec![0u8; pack::DETECT_SAMPLE];
         let n = doc
             .snapshot()
@@ -384,7 +488,7 @@ impl Workspace {
             .unwrap_or(0);
         sample.truncate(n);
         let pack = self.options.packs.for_file(path, &sample).cloned();
-        Ok(OpenFile {
+        OpenFile {
             path: path.to_path_buf(),
             doc,
             pack,
@@ -393,7 +497,7 @@ impl Workspace {
             class_counts: Mutex::default(),
             checks: Mutex::default(),
             searches: Mutex::default(),
-        })
+        }
     }
 
     pub fn list_files(&self) -> Vec<KnownFile> {
@@ -434,6 +538,16 @@ impl Workspace {
                 id: p.id.clone(),
                 name: p.title().to_string(),
                 skill: p.skill.clone(),
+                analyzers: p
+                    .plugins
+                    .iter()
+                    .flat_map(|plugin| &plugin.analyzers)
+                    .map(|a| AnalyzerInfo {
+                        name: a.name.clone(),
+                        title: a.title.clone(),
+                        description: a.description.clone(),
+                    })
+                    .collect(),
             }),
             objects: f.objects.lock().unwrap().as_ref().map(|o| o.len()),
             xml: f.xml_like,
@@ -929,6 +1043,7 @@ impl Workspace {
     pub fn profile_class(&self, path: &str, class: &str, sample: usize) -> Result<Profile> {
         let f = self.file(path)?;
         let index = self.objects(&f)?;
+        let names = AttributeNames::for_pack(f.pack.as_ref());
         let counts = self.class_counts(&f, &index)?;
         let number = index
             .class_number(class)
@@ -957,7 +1072,7 @@ impl Workspace {
             buf.truncate(n);
             let text = decode::decode_line(decode::trim_partial_utf8(&buf), snapshot.encoding());
             let mut seen_here: Vec<String> = Vec::new();
-            for (name, value) in object_attributes(&text) {
+            for (name, value) in names.object_attributes(&text) {
                 let s = stats.entry(name.clone()).or_default();
                 if !seen_here.contains(&name) {
                     s.present += 1;
@@ -1023,7 +1138,10 @@ impl Workspace {
                     &index,
                     &f.path,
                     rules,
-                    &checks::Options { examples: 50 },
+                    &checks::Options {
+                        examples: 50,
+                        names: AttributeNames::for_pack(f.pack.as_ref()),
+                    },
                     &checks::Progress::default(),
                     &AtomicBool::new(false),
                 )
@@ -1077,10 +1195,190 @@ impl Workspace {
         })
     }
 
+    /// XML: an object's attributes (`object_attributes`), as (name, value).
+    pub fn attributes_of(&self, path: &str, object: &str) -> Result<Vec<(String, String)>> {
+        let f = self.file(path)?;
+        let index = self.objects(&f)?;
+        let o = self.find_object(&index, object)?;
+        let own_end = index.own_end(&o).map_err(|e| e.to_string())?;
+        let end = if own_end == 0 {
+            o.start + 256 * 1024
+        } else {
+            own_end
+        };
+        let mut buf = vec![0u8; (end - o.start).min(256 * 1024) as usize];
+        let snapshot = f.doc.snapshot();
+        let n = snapshot
+            .source
+            .read_at(o.start, &mut buf)
+            .map_err(|e| e.to_string())?;
+        buf.truncate(n);
+        let text = decode::decode_line(&buf, snapshot.encoding());
+        Ok(AttributeNames::for_pack(f.pack.as_ref())
+            .object_attributes(&text)
+            .into_iter()
+            .map(|(k, v)| (k, self.redact(&v)))
+            .collect())
+    }
+
+    /// XML: one row per object of `class`, in file order, starting after object number
+    /// `after`: its path, line and the first value of each of `attributes` (null if it has
+    /// none). `next` continues the table.
+    pub fn object_table(
+        &self,
+        path: &str,
+        class: &str,
+        attributes: &[String],
+        after: Option<u32>,
+        limit: usize,
+    ) -> Result<Table> {
+        let f = self.file(path)?;
+        let index = self.objects(&f)?;
+        let counts = self.class_counts(&f, &index)?;
+        let number = index
+            .class_number(class)
+            .ok_or_else(|| format!("No class {class:?}; object_classes lists them"))?;
+        let total = counts.get(number as usize).copied().unwrap_or(0);
+        let limit = limit.clamp(1, self.options.limits.max_items.max(1));
+        // The objects of the page: number, start, where their own XML ends, parent, and
+        // their own path component.
+        struct Pick {
+            index: u32,
+            start: u64,
+            own_end: u64,
+            parent: Option<u32>,
+            component: String,
+        }
+        let mut picked: Vec<Pick> = Vec::new();
+        let mut pending: Option<Pick> = None;
+        let mut more = false;
+        let from = after.map_or(0, |a| a + 1);
+        index
+            .scan_from(from, &AtomicBool::new(false), |o, id| {
+                if let Some(mut p) = pending.take() {
+                    if o.parent == Some(p.index) {
+                        p.own_end = o.start;
+                    }
+                    picked.push(p);
+                }
+                if o.class != number {
+                    return true;
+                }
+                if picked.len() >= limit {
+                    more = true;
+                    return false;
+                }
+                pending = Some(Pick {
+                    index: o.index,
+                    start: o.start,
+                    own_end: if o.end == 0 {
+                        o.start + 256 * 1024
+                    } else {
+                        o.end
+                    },
+                    parent: o.parent,
+                    component: index
+                        .rules
+                        .component(index.class_name(o), &String::from_utf8_lossy(id)),
+                });
+                true
+            })
+            .map_err(|e| e.to_string())?;
+        picked.extend(pending);
+        let snapshot = f.doc.snapshot();
+        let names = AttributeNames::for_pack(f.pack.as_ref());
+        let mut rows = Vec::with_capacity(picked.len());
+        let mut region = Vec::new();
+        let mut region_start = 0u64;
+        // Siblings share their parent's path, and rows come in file order, so lines are
+        // counted on from the previous row within what was read.
+        let mut parent_path: Option<(u32, String)> = None;
+        let mut last_line: Option<(u64, u64)> = None;
+        let own_end = |p: &Pick| p.own_end.min(p.start + 256 * 1024).max(p.start);
+        for (k, p) in picked.iter().enumerate() {
+            let start = p.start;
+            let end = own_end(p);
+            // Read this object with the next ones that fit in 1 MiB, and nothing more: the
+            // objects of a class can be far apart in a big file.
+            if start < region_start || end > region_start + region.len() as u64 {
+                let mut region_end = end;
+                for q in &picked[k + 1..] {
+                    if own_end(q) - start > 1 << 20 {
+                        break;
+                    }
+                    region_end = region_end.max(own_end(q));
+                }
+                region.resize((region_end - start) as usize, 0);
+                let n = snapshot
+                    .source
+                    .read_uncached(start, &mut region)
+                    .map_err(|e| e.to_string())?;
+                region.truncate(n);
+                region_start = start;
+                last_line = None;
+            }
+            let a = (start - region_start) as usize;
+            let b = ((end - region_start) as usize).clamp(a, region.len());
+            let line = match last_line {
+                Some((offset, line)) if offset >= region_start && offset <= start => {
+                    let from = (offset - region_start) as usize;
+                    line + memchr::memchr_iter(b'\n', &region[from..a]).count() as u64
+                }
+                _ => self.line_of(&snapshot, start),
+            };
+            last_line = Some((start, line));
+            let path = match p.parent {
+                None => p.component.clone(),
+                Some(parent) => {
+                    if parent_path.as_ref().is_none_or(|(n, _)| *n != parent) {
+                        let path = index.path(parent).map_err(|e| e.to_string())?;
+                        parent_path = Some((parent, path));
+                    }
+                    let (_, above) = parent_path.as_ref().unwrap();
+                    format!("{above}{}{}", index.rules.separator(), p.component)
+                }
+            };
+            let text = decode::decode_line(&region[a..b], snapshot.encoding());
+            let mut row = vec![
+                serde_json::Value::from(self.redact(&path)),
+                serde_json::Value::from(line),
+            ];
+            for value in names.object_values(&text, attributes) {
+                row.push(value.map_or(serde_json::Value::Null, |v| {
+                    serde_json::Value::from(self.redact(v.trim()))
+                }));
+            }
+            rows.push(row);
+        }
+        let mut columns = vec!["path".to_string(), "line".to_string()];
+        columns.extend(attributes.iter().cloned());
+        Ok(Table {
+            columns,
+            next: if more {
+                picked.last().map(|p| p.index)
+            } else {
+                None
+            },
+            total,
+            rows,
+        })
+    }
+
     // -----------------------------------------------------------------------------------------
     // Findings
 
     pub fn add_finding(&self, path: &str, new: NewFinding, kind: Kind) -> Result<Finding> {
+        self.add_finding_from(path, new, kind, "claude")
+    }
+
+    /// Adds a finding written by `source`, such as a plugin's id.
+    pub fn add_finding_from(
+        &self,
+        path: &str,
+        new: NewFinding,
+        kind: Kind,
+        source: &str,
+    ) -> Result<Finding> {
         let f = self.file(path)?;
         let lines = f.doc.snapshot().line_count();
         if let Some(line) = new.line
@@ -1102,7 +1400,7 @@ impl Workspace {
                 object: new.object.map(|o| self.redactor.restore(&o, false)),
                 title: self.redactor.restore(&new.title, false),
                 detail: self.redactor.restore(&new.detail, false),
-                source: "claude".into(),
+                source: source.into(),
             })
             .map_err(|e| format!("Can't save the finding: {e}"))
     }
@@ -1176,35 +1474,177 @@ pub fn template(line: &str) -> String {
 /// of its start tag (namespace declarations left out), then its leaf elements as in
 /// [`leaf_values`].
 pub fn object_attributes(xml: &str) -> Vec<(String, String)> {
+    AttributeNames::default().object_attributes(xml)
+}
+
+/// How child elements' values are named: by their path below the object, leaving out
+/// container elements such as `attributes` (and those a pack adds in `attribute_containers`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttributeNames {
+    containers: Vec<String>,
+}
+
+impl Default for AttributeNames {
+    fn default() -> Self {
+        AttributeNames {
+            containers: vec!["attributes".into()],
+        }
+    }
+}
+
+impl AttributeNames {
+    /// `attributes`, and the pack's `attribute_containers` (`*` patterns).
+    pub fn for_pack(pack: Option<&Pack>) -> AttributeNames {
+        let mut names = AttributeNames::default();
+        if let Some(p) = pack {
+            names
+                .containers
+                .extend(p.attribute_containers.iter().cloned());
+        }
+        names
+    }
+
+    fn container(&self, name: &str) -> bool {
+        self.containers
+            .iter()
+            .any(|p| crate::pack::name_matches(p, name))
+    }
+
+    /// The name of the element at the top of `stack`, written into `path`: the path below
+    /// the object, containers left out (but never the element itself).
+    fn leaf_path(&self, stack: &[&str], path: &mut String) {
+        path.clear();
+        let Some((leaf, above)) = stack.split_last() else {
+            return;
+        };
+        for n in above.iter().skip(1).filter(|n| !self.container(n)) {
+            path.push_str(n);
+            path.push('.');
+        }
+        if stack.len() > 1 {
+            path.push_str(leaf);
+        }
+    }
+
+    /// The object's start-tag attributes (namespace declarations left out), then its
+    /// `leaf_values`.
+    pub fn object_attributes(&self, xml: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        start_tag_attributes(xml, |name, value| {
+            out.push((name.to_string(), unescape_text(value)));
+            true
+        });
+        out.extend(self.leaf_values(xml));
+        out
+    }
+
+    /// `(name, text)` for every element in `xml` that holds only text.
+    pub fn leaf_values(&self, xml: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut path = String::new();
+        leaf_scan(xml, |stack, text| {
+            self.leaf_path(stack, &mut path);
+            if !path.is_empty() {
+                out.push((path.clone(), unescape_text(text)));
+            }
+            true
+        });
+        out
+    }
+
+    /// The first value of each of `wanted` (names as `object_attributes` gives them) in `xml`,
+    /// or `None`. Faster than `object_attributes` when few are wanted: stops once all are found.
+    pub fn object_values(&self, xml: &str, wanted: &[String]) -> Vec<Option<String>> {
+        object_values_with(self, xml, wanted)
+    }
+}
+
+/// `AttributeNames::object_values` with the default names.
+pub fn object_values(xml: &str, wanted: &[String]) -> Vec<Option<String>> {
+    AttributeNames::default().object_values(xml, wanted)
+}
+
+fn object_values_with(names: &AttributeNames, xml: &str, wanted: &[String]) -> Vec<Option<String>> {
+    let mut out: Vec<Option<String>> = vec![None; wanted.len()];
+    let mut missing = wanted.len();
+    if missing == 0 {
+        return out;
+    }
+    start_tag_attributes(xml, |name, value| {
+        for (w, slot) in wanted.iter().zip(out.iter_mut()) {
+            if slot.is_none() && w == name {
+                *slot = Some(unescape_text(value));
+                missing -= 1;
+            }
+        }
+        missing > 0
+    });
+    if missing == 0 {
+        return out;
+    }
+    // The last part of each wanted name, to rule out most leaves without building their path.
+    let last: Vec<&str> = wanted
+        .iter()
+        .map(|w| w.rsplit('.').next().unwrap_or(w))
+        .collect();
+    let mut path = String::new();
+    leaf_scan(xml, |stack, text| {
+        let name = stack[stack.len() - 1];
+        if !last.contains(&name) {
+            return true;
+        }
+        names.leaf_path(stack, &mut path);
+        for (w, slot) in wanted.iter().zip(out.iter_mut()) {
+            if slot.is_none() && *w == path {
+                *slot = Some(unescape_text(text));
+                missing -= 1;
+            }
+        }
+        missing > 0
+    });
+    out
+}
+
+/// Calls `f(local name, raw value)` for the attributes of the first start tag in `xml`, leaving
+/// out namespace declarations, until it returns false.
+fn start_tag_attributes(xml: &str, mut f: impl FnMut(&str, &str) -> bool) {
     static ATTR: OnceLock<Regex> = OnceLock::new();
     let attr = ATTR.get_or_init(|| {
         Regex::new(r#"([A-Za-z_][\w.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap()
     });
-    let mut out = Vec::new();
-    if let Some(start) = xml.find('<')
-        && let Some(len) = xml[start..].find('>')
-    {
-        let tag = &xml[start + 1..start + len];
-        let attrs = tag.find(char::is_whitespace).map_or("", |i| &tag[i..]);
-        for caps in attr.captures_iter(attrs) {
-            let name = &caps[1];
-            if name == "xmlns" || name.starts_with("xmlns:") {
-                continue;
-            }
-            let name = name.rsplit(':').next().unwrap_or(name);
-            let value = caps.get(2).or(caps.get(3)).map_or("", |m| m.as_str());
-            out.push((name.to_string(), unescape_text(value)));
+    let Some(start) = memchr::memchr(b'<', xml.as_bytes()) else {
+        return;
+    };
+    let Some(len) = memchr::memchr(b'>', &xml.as_bytes()[start..]) else {
+        return;
+    };
+    let tag = &xml[start + 1..start + len];
+    if !tag.contains('=') {
+        return;
+    }
+    let attrs = tag.find(char::is_whitespace).map_or("", |i| &tag[i..]);
+    for caps in attr.captures_iter(attrs) {
+        let name = &caps[1];
+        if name == "xmlns" || name.starts_with("xmlns:") {
+            continue;
+        }
+        let value = caps.get(2).or(caps.get(3)).map_or("", |m| m.as_str());
+        if !f(local_name(name), value) {
+            return;
         }
     }
-    out.extend(leaf_values(xml));
-    out
 }
 
 /// `(name, text)` for every element in `xml` that holds only text, named by its path below the
 /// first element (namespace prefixes dropped, `attributes` containers left out, joined by `.`).
 pub fn leaf_values(xml: &str) -> Vec<(String, String)> {
+    AttributeNames::default().leaf_values(xml)
+}
+
+/// Calls `f(open elements, raw text)` for every element in `xml` that holds only text, until it
+/// returns false. The element is the last one in the stack.
+fn leaf_scan(xml: &str, mut f: impl FnMut(&[&str], &str) -> bool) {
     let b = xml.as_bytes();
-    let mut out = Vec::new();
     let mut stack: Vec<&str> = Vec::new();
     // Where the text after the last start tag begins, and the depth of that element.
     let mut open_text: Option<(usize, usize)> = None;
@@ -1231,17 +1671,9 @@ pub fn leaf_values(xml: &str) -> Vec<(String, String)> {
             if let Some((start, depth)) = open_text.take()
                 && depth == stack.len()
                 && stack.last() == Some(&name)
+                && !f(&stack, &xml[start..lt])
             {
-                let mut path = String::new();
-                for n in stack[1..].iter().filter(|n| **n != "attributes") {
-                    if !path.is_empty() {
-                        path.push('.');
-                    }
-                    path.push_str(n);
-                }
-                if !path.is_empty() {
-                    out.push((path, unescape_text(&xml[start..lt])));
-                }
+                return;
             }
             if let Some(pos) = stack.iter().rposition(|n| *n == name) {
                 stack.truncate(pos);
@@ -1260,7 +1692,6 @@ pub fn leaf_values(xml: &str) -> Vec<(String, String)> {
             }
         }
     }
-    out
 }
 
 /// `text`, cut to at most `max` bytes at a character boundary.
@@ -1277,7 +1708,10 @@ fn cut(text: &str, max: usize) -> String {
 
 /// A tag name without its namespace prefix.
 fn local_name(name: &str) -> &str {
-    name.rsplit(':').next().unwrap_or(name)
+    match name.bytes().rposition(|b| b == b':') {
+        Some(i) => &name[i + 1..],
+        None => name,
+    }
 }
 
 fn unescape_text(text: &str) -> String {
@@ -1411,6 +1845,36 @@ mod tests {
                 ("empty".to_string(), String::new()),
             ]
         );
+        let wanted = ["timers.t1", "id", "t1", "name", "power"].map(String::from);
+        assert_eq!(
+            object_values(xml, &wanted),
+            [Some("5"), Some("C1"), None, Some("a & b"), Some("20")].map(|v| v.map(String::from))
+        );
+        assert_eq!(object_attributes(xml)[0], ("id".into(), "C1".into()));
+
+        // A pack's containers are left out of names, but never the element itself.
+        let pack = Pack {
+            attribute_containers: vec!["wrap*".into()],
+            ..Default::default()
+        };
+        let names = AttributeNames::for_pack(Some(&pack));
+        let xml = "<Cell id=\"C1\"><attributes><wrapType>t</wrapType><wrapCell><power>5</power>\
+                   <timers><t1>2</t1></timers></wrapCell></attributes></Cell>";
+        assert_eq!(
+            names.object_attributes(xml),
+            [
+                ("id", "C1"),
+                ("wrapType", "t"),
+                ("power", "5"),
+                ("timers.t1", "2")
+            ]
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+        );
+        assert_eq!(
+            names.object_values(xml, &["timers.t1".into(), "power".into()]),
+            [Some("2".to_string()), Some("5".to_string())]
+        );
+        assert_eq!(leaf_values(xml)[1].0, "wrapCell.power");
     }
 
     #[test]

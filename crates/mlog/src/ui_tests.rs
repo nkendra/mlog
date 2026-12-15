@@ -12,6 +12,7 @@ use egui_kittest::kittest::Queryable;
 
 use crate::app::MlogApp;
 use crate::config::Store;
+use crate::format;
 
 /// A fictional log of about `bytes` bytes.
 pub fn sample_log(dir: &Path, name: &str, bytes: u64) -> PathBuf {
@@ -458,11 +459,13 @@ fn settle_search(harness: &mut Harness<'_, MlogApp>) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         harness.step();
-        let running = harness.state().tabs()[0]
-            .search
-            .session
-            .as_ref()
-            .is_some_and(|s| s.is_running());
+        // A new session starts its job on a later frame, so wait until it has searched the
+        // whole file, not just until no job is running.
+        let tab = &harness.state().tabs()[0];
+        let file_len = tab.doc.as_ref().map_or(0, |d| d.status().file_len);
+        let running = tab.search.session.as_ref().is_some_and(|s| {
+            s.is_running() || (s.error().is_none() && s.searched_bytes() < file_len)
+        });
         if !running {
             break;
         }
@@ -1227,4 +1230,81 @@ fn checks_find_planted_problems() {
         .click();
     harness.run_steps(3);
     assert_eq!(cursor(&harness), Some(line));
+}
+
+/// A pack plugin runs from the View menu once trusted, its findings appear, and a tool shows its
+/// output for the object at the cursor.
+#[test]
+fn plugins_run_from_the_menu() {
+    let python = std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !python {
+        eprintln!("python3 not found; skipped");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let xml = sample_xml(dir.path(), "inventory.xml", 400_000);
+    let text = std::fs::read_to_string(&xml).unwrap();
+    let mut harness = harness_with(vec![xml.clone()], store_with_packs(config.path()));
+    settle(&mut harness);
+    settle_objects(&mut harness);
+
+    harness.get_by_label("View").click();
+    harness.run_steps(2);
+    harness.get_by_label("Analyzers").click();
+    harness.run_steps(2);
+    harness
+        .get_by_label("Cells with unusual maximum power")
+        .click();
+    harness.run_steps(3);
+    // Not trusted yet: mlog asks, showing the command.
+    harness.get_by_label("Run plugin inventory-analyzers?");
+    harness.get_by_label("python3 tools/inventory_plugin.py");
+    screenshot(&mut harness, "plugin-trust");
+    harness.get_by_label("Trust and Run").click();
+    step_until(&mut harness, "the analyzer", |app| {
+        app.plugins().result().is_some()
+    });
+    let summary = harness.state().plugins().result().unwrap().unwrap();
+    let planted = text.matches("<maxPower>99999</maxPower>").count();
+    assert!(planted > 0);
+    assert!(summary.starts_with(&format!("{planted} of ")), "{summary}");
+    step_until(&mut harness, "the findings", |app| {
+        app.findings_open() && app.tabs()[0].findings.list.len() == planted.min(20)
+    });
+    let finding = harness.state().tabs()[0].findings.list[0].clone();
+    assert_eq!(finding.source, "inventory-analyzers");
+    harness.run_steps(2);
+    screenshot(&mut harness, "plugin-run");
+
+    // The finding's link goes to the cell; the tool explains the path of the object there.
+    let line = finding.line.unwrap();
+    harness
+        .get_all_by_label(&format!("line {}", format::count(line + 1)))
+        .next()
+        .unwrap()
+        .click();
+    harness.run_steps(3);
+    assert_eq!(cursor(&harness), Some(line));
+    harness.get_by_label("View").click();
+    harness.run_steps(2);
+    harness.get_by_label("Tools").click();
+    harness.run_steps(2);
+    harness.get_by_label("Explain the object's path").click();
+    harness.run_steps(3);
+    harness.get_by_label("Trust and Run").click();
+    step_until(&mut harness, "the tool", |app| {
+        app.plugins()
+            .result()
+            .is_some_and(|r| r.is_ok_and(|out| out.contains("Cell: ")))
+    });
+    let out = harness.state().plugins().result().unwrap().unwrap();
+    let object = finding.object.unwrap();
+    let last = object.rsplit(',').next().unwrap().replace('=', ": ");
+    assert!(out.contains(&last), "{out}");
+    harness.run_steps(2);
+    screenshot(&mut harness, "plugin-tool");
 }

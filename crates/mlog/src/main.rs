@@ -13,6 +13,7 @@ mod findings_ui;
 mod format;
 mod log_view;
 mod objects_ui;
+mod plugins_ui;
 mod search_ui;
 mod settings_ui;
 mod tab;

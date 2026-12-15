@@ -77,6 +77,7 @@ async fn claude_can_triage_a_log_through_mcp() {
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     for expected in [
         "file_info",
+        "run_analyzer",
         "search",
         "count",
         "read_lines",
@@ -234,5 +235,125 @@ async fn claude_can_check_xml_objects() {
         .await
         .unwrap();
     assert!(text(&r).contains("\"earlier_run\":true"));
+    client.cancel().await.unwrap();
+}
+
+/// run_analyzer runs a pack's plugin only once the user has trusted it.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_can_run_trusted_analyzers() {
+    let python = std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !python {
+        eprintln!("python3 not found; skipped");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let pack_dir = dir.path().join("pack");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    std::fs::write(
+        pack_dir.join("mlog-pack.toml"),
+        r#"
+id = "cells"
+schema_version = 1
+[detect]
+content = "<inventory"
+[[plugins]]
+id = "counter"
+command = ["python3", "count.py"]
+[[plugins.analyzers]]
+name = "count-cells"
+title = "Count cells"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pack_dir.join("count.py"),
+        r#"
+import mlog_plugin
+plugin = mlog_plugin.Plugin()
+
+@plugin.analyzer("count-cells")
+def count(host, file):
+    rows = list(host.table("Cell", ["power"]))
+    host.finding("Cell at 10.0.0.7", line=rows[0]["line"], object=rows[0]["path"])
+    return f"{len(rows)} cells; the first is at 10.0.0.7"
+
+plugin.run()
+"#,
+    )
+    .unwrap();
+    let xml = dir.path().join("cells.xml");
+    std::fs::write(
+        &xml,
+        "<inventory>\n<Cell id=\"A\"><power>5</power></Cell>\n<Cell id=\"B\"/>\n</inventory>\n",
+    )
+    .unwrap();
+    let path = xml.to_str().unwrap();
+    let packs = Packs::discover(&[dir.path().to_path_buf()]);
+    assert!(packs.problems.is_empty(), "{:?}", packs.problems);
+    let trust = mlog_core::plugin::Trust::new(dir.path().join("trusted.toml"));
+    let workspace = Workspace::new(Options {
+        packs: packs.clone(),
+        objects_cache: dir.path().join("cache"),
+        findings: findings::Store::new(dir.path().join("findings")),
+        redact: RedactSettings::default(),
+        limits: Limits::default(),
+        index_wait: Duration::from_secs(10),
+        known_files: Vec::new(),
+    })
+    .unwrap();
+    let server = MlogServer::new(workspace, None).with_trust(trust.clone());
+    let (server_end, client_end) = tokio::io::duplex(1 << 16);
+    tokio::spawn(async move {
+        server
+            .serve(server_end)
+            .await
+            .unwrap()
+            .waiting()
+            .await
+            .unwrap();
+    });
+    let client = ().serve(client_end).await.unwrap();
+
+    let r = client
+        .call_tool(call("file_info", json!({ "path": path })))
+        .await
+        .unwrap();
+    assert!(
+        text(&r).contains("\"analyzers\":[{\"name\":\"count-cells\""),
+        "{}",
+        text(&r)
+    );
+
+    let run = json!({ "path": path, "analyzer": "count-cells" });
+    let r = client
+        .call_tool(call("run_analyzer", run.clone()))
+        .await
+        .unwrap();
+    assert_eq!(r.is_error, Some(true));
+    assert!(
+        text(&r).contains("mlog plugins trust cells/counter"),
+        "{}",
+        text(&r)
+    );
+
+    let pack = packs.packs.iter().find(|p| p.id == "cells").unwrap();
+    trust
+        .trust(&mlog_core::plugin::Runnable::plugin(pack, &pack.plugins[0]))
+        .unwrap();
+    let r = client.call_tool(call("run_analyzer", run)).await.unwrap();
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    let answer: Value = serde_json::from_str(text(&r)).unwrap();
+    // The plugin saw the real address; Claude gets a pseudonym.
+    assert_eq!(answer["summary"], "2 cells; the first is at <ip-1>");
+    assert_eq!(answer["findings"], 1);
+    let r = client
+        .call_tool(call("list_findings", json!({ "path": path })))
+        .await
+        .unwrap();
+    assert!(text(&r).contains("Cell at <ip-1>"), "{}", text(&r));
+    assert!(text(&r).contains("\"source\":\"counter\""), "{}", text(&r));
     client.cancel().await.unwrap();
 }

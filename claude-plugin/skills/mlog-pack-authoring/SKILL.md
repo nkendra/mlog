@@ -69,3 +69,5 @@ severity = "error"                    # values, range, pattern or refers_back
 - Unknown keys are errors, so typos are caught.
 - The longest `extends` chain wins when several packs detect a file.
 - Changing the rules rebuilds the object index on next open.
+- For analyses rules can't express (statistics across objects, outliers, cross-object
+  consistency), write a plugin: see the `mlog-plugin-authoring` skill.

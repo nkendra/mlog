@@ -61,6 +61,7 @@ cargo run --release -p mlog -- search FILE PATTERN  # matching lines; --count, -
 cargo run --release -p mlog -- objects FILE --find 'Class=*'   # XML object index; --at, --pack DIR
 cargo run --release -p mlog -- check FILE           # object checks; --pack DIR, --examples N
 cargo run --release -p mlog -- packs list           # pack folders and packs; `packs check DIR`
+cargo run --release -p mlog -- plugins test DIR FILE  # run a pack's analyzers; list|trust|run
 cargo run --release -p mlog -- setup claude         # explain the MCP setup; --apply does it
 cargo run --release -p mlog -- mcp                  # MCP server on stdio (needs [claude] enabled)
 scripts/macos-app.sh [--install]                    # build mlog.app (ad-hoc signed)

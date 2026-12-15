@@ -1,5 +1,5 @@
-//! The findings panel: what Claude (through `mlog mcp`) recorded about the file in the active
-//! tab, read from the findings store, which another process may be writing.
+//! The findings panel: what Claude (through `mlog mcp`) and pack plugins recorded about the file
+//! in the active tab, read from the findings store, which another process may be writing.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -69,6 +69,11 @@ impl FindingsView {
         marks
     }
 
+    /// Reads the store at the next poll, rather than up to a second later.
+    pub fn refresh(&mut self) {
+        self.checked = None;
+    }
+
     /// Forgets what was read, after the findings were cleared.
     pub fn reset(&mut self) {
         self.list.clear();
@@ -120,8 +125,8 @@ pub fn panel(ui: &mut Ui, view: &mut FindingsView) -> Option<FindingsAction> {
     if view.list.is_empty() {
         ui.label(
             RichText::new(
-                "Nothing yet. Ask Claude Code about this file (after `mlog setup claude`); what \
-                 it finds appears here.",
+                "Nothing yet. Ask Claude Code about this file (after `mlog setup claude`), or \
+                 run one of the pack's analyzers (View > Analyzers); what they find appears here.",
             )
             .weak(),
         );
@@ -151,6 +156,9 @@ pub fn panel(ui: &mut Ui, view: &mut FindingsView) -> Option<FindingsAction> {
                         if link.clicked() {
                             action = Some(FindingsAction::GotoObject(object.clone()));
                         }
+                    }
+                    if f.source != "claude" && !f.source.is_empty() {
+                        ui.label(RichText::new(format!("from {}", f.source)).weak().small());
                     }
                 });
                 if !f.detail.is_empty() {

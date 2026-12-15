@@ -317,6 +317,10 @@ through a `Notifier` callback (`Box<dyn Fn() + Send + Sync>`), which the GUI wir
   - *Checks* (View > Run Checks) run in the background with progress and Stop; the window
     lists each failed check with its count and examples (line, path, problem), and the checks
     that passed. Clicking an example goes to it.
+- **Plugins** (View > Analyzers and View > Tools, for the file's pack). The first run of a
+  plugin or tool asks for trust, showing the command and its folder. A run window shows
+  progress, Stop, and the summary; findings go to the findings panel, marked with the plugin's
+  id. A tool's output appears in the same window.
 
 ## 7. Tables: CSV and TSV (M9)
 
@@ -424,31 +428,38 @@ Claude ignores `mlog-pack.toml` unless `SKILL.md` points to it.
 
 ### 8.5 Code plugins
 
-- **Protocol.** A plugin is a program, usually Python, declared in a pack. mlog starts it when
-  needed and keeps it running. The two sides speak JSON-RPC 2.0 over stdin and stdout, in both
-  directions, the way an editor talks to a language server.
+- **Protocol** (`plugins.md`). A plugin is a program, usually Python, declared in a pack. mlog
+  starts it for each run. The two sides speak JSON-RPC 2.0 over stdin and stdout, one message per
+  line, in both directions, the way an editor talks to a language server. `mlog_core::plugin`
+  runs it and answers its calls from a query workspace (`query`) that shares the app's open
+  files and indexes, without redaction.
 - **What a plugin can provide:**
+  - analyzers, which produce findings (done in M8);
   - search providers, which appear as a search-bar mode and fill the filtered view;
-  - analyzers, which produce findings;
   - actions on lines or objects;
   - derived table columns;
   - decoders, which open a binary format as text.
 - **Host API.** mlog offers the plugin `mo.find`, `mo.get`, `mo.children`, `mo.table`,
-  `lines.read`, `search.run` and `findings.add`.
+  `lines.read`, `search.run` and `findings.add`, among others (`plugins.md`). A Python helper,
+  `mlog_plugin`, is built into mlog and put on the plugin's `PYTHONPATH`.
 - **Speed.**
   - Plugins never read the big file; Rust does every whole-file pass, in parallel.
-  - Calls are queries rather than loops. For example, `mo.table(class=..., attrs=[...],
-    where=...)` returns columns for every match in one call.
+  - Calls are queries rather than loops. For example, `mo.table(class=..., attributes=[...])`
+    returns columns for every object of a class, a page at a time. Extraction looks only for the
+    attributes asked for and stops when it has them.
   - Results come in pages of thousands of rows: JSON first, and a binary encoding (MessagePack
     or Arrow) only if measurements show JSON is the bottleneck.
   - Targets: 100,000 rows in under a second, and a check over every object in a 20 GB file in
     seconds once the index exists.
-- **Simple commands.** `[[tools]]` (run a command, show its output) and `[[decoders]]` (open a
-  binary format as text). Both run with an argument list, never through a shell.
-- **Trust.** Commands run only from pack paths you added. mlog shows each command on first run
-  and again when the pack's version changes. Plugins run as separate processes, so a crash
-  doesn't take mlog down.
-- **Claude access.** mlog's MCP server re-exports plugin capabilities as tools.
+- **Simple commands.** `[[tools]]` (run a command on the current file with `{file}`, `{line}`
+  and `{object}` filled in, and show its output) and `[[decoders]]` (open a binary format as
+  text; later). Both run with an argument list, never through a shell.
+- **Trust.** Commands run only from pack paths you added, and only once trusted. mlog shows each
+  command on first run, and again when the command or a file of the pack it names changes (a
+  fingerprint of both is kept in `trusted-plugins.toml`). Plugins run as separate processes, so
+  a crash doesn't take mlog down.
+- **Claude access.** `file_info` lists a file's analyzers and `run_analyzer` runs a trusted one;
+  what Claude sees of the result is redacted.
 - **Authoring.** The `mlog-plugin-authoring` skill, the protocol spec and `mlog plugins test`
   (which runs a plugin against `samples/`) let Claude Code write plugins in a pack repo.
 - **Alternatives considered:**
@@ -481,7 +492,8 @@ Lines count from 1. Everything except findings and marks is read-only. Answers a
 | `profile_class` | For a sample of a class's objects (up to 2,000): per attribute, presence, distinct values, commonest values, numeric range. Varying attributes first; constant ones as name and value. |
 | `add_finding`, `add_mark`, `list_findings` | Annotation only: the findings store, which the GUI shows. |
 | `run_checks` | XML: the built-in and pack checks, counts per check with examples; the results are kept for later calls. |
-| Later | `structure_profile` for JSON Lines, plugin tools. |
+| `run_analyzer` | Runs one of the pack's analyzers (`file_info` lists them) if the user has trusted its plugin; returns the redacted summary and the number of findings, which `list_findings` returns. |
+| Later | `structure_profile` for JSON Lines. |
 
 ### 9.3 Path A: MCP for Claude Code (M7)
 
@@ -494,8 +506,8 @@ Lines count from 1. Everything except findings and marks is read-only. Answers a
   panel that opens when new ones arrive, and adds marks to the file's marks. A live endpoint in
   the GUI isn't needed for this, so it is deferred.
 - **Skills.** The public plugin in `claude-plugin/` (marketplace in `.claude-plugin/`) has
-  `mlog-triage`, `mlog-structured-review` and `mlog-pack-authoring`. `mlog-plugin-authoring`
-  comes with plugins (M8). Pack repos provide domain and vendor skills, and `file_info` names
+  `mlog-triage`, `mlog-structured-review`, `mlog-pack-authoring` and (from M8)
+  `mlog-plugin-authoring`. Pack repos provide domain and vendor skills, and `file_info` names
   the one that applies.
 - **Setup in three steps or fewer:**
   1. install mlog;

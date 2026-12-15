@@ -97,6 +97,12 @@ pub enum Command {
         #[arg(long, default_value_t = 5)]
         examples: usize,
     },
+    /// Code plugins and tools in packs: list them, trust one, run an analyzer, or test a
+    /// pack's plugins.
+    Plugins {
+        #[command(subcommand)]
+        command: PluginsCommand,
+    },
     /// Packs: list the ones mlog finds, or check one.
     Packs {
         #[command(subcommand)]
@@ -137,6 +143,26 @@ pub enum SetupTarget {
 }
 
 #[derive(Subcommand)]
+pub enum PluginsCommand {
+    /// The plugins and tools of the packs mlog finds, and whether each is trusted.
+    List,
+    /// Trust a plugin or tool as it is now: PACK/ID, as `mlog plugins list` shows them.
+    Trust { name: String },
+    /// Run an analyzer on a file. Its findings are saved, as from the app, and printed.
+    Run {
+        file: PathBuf,
+        analyzer: String,
+        /// Trust the analyzer's plugin first, as it is now.
+        #[arg(long)]
+        trust: bool,
+    },
+    /// For pack authors: run every analyzer of the pack in DIR on sample files (those in
+    /// DIR/samples when none are given), printing what they find. Nothing is saved, and the
+    /// plugins needn't be trusted: naming the folder is the permission.
+    Test { dir: PathBuf, samples: Vec<PathBuf> },
+}
+
+#[derive(Subcommand)]
 pub enum PacksCommand {
     /// List the packs found on the pack paths, and any problems.
     List,
@@ -157,6 +183,7 @@ pub fn run(command: Command) -> ExitCode {
             rebuild,
         } => objects_cmd(&file, pack, find, anchored, ignore_case, at, max, rebuild),
         Command::Packs { command } => packs_cmd(command),
+        Command::Plugins { command } => plugins_cmd(command),
         Command::Check {
             file,
             pack,
@@ -630,6 +657,7 @@ fn check_cmd(path: &Path, pack_dir: Option<PathBuf>, examples: usize) -> io::Res
     let show = io::stderr().is_terminal();
     let options = mlog_core::checks::Options {
         examples: examples.max(1),
+        names: mlog_core::query::AttributeNames::for_pack(pack.as_ref()),
     };
     let report = std::thread::scope(|scope| {
         let done = std::sync::Arc::new(AtomicBool::new(false));
@@ -812,7 +840,8 @@ fn mcp() -> io::Result<()> {
     } else {
         store.audit_log().map(mlog_ai::Audit::new)
     };
-    mlog_ai::serve_stdio(mlog_ai::MlogServer::new(workspace, audit)).map_err(io::Error::other)
+    let server = mlog_ai::MlogServer::new(workspace, audit).with_trust(store.trust());
+    mlog_ai::serve_stdio(server).map_err(io::Error::other)
 }
 
 /// `mlog setup claude`: explains, and with `apply`, turns Claude on and registers the server.
@@ -905,6 +934,268 @@ fn setup_claude(apply: bool, scope: &str) -> io::Result<()> {
             )?;
             writeln!(out, "  claude {}", args.join(" "))?;
         }
+    }
+    Ok(())
+}
+
+fn plugins_cmd(command: PluginsCommand) -> io::Result<()> {
+    use mlog_core::plugin::{self, Runnable};
+    let store = Store::default_location();
+    let settings = store.load_settings().0;
+    let packs = store.discover_packs(&settings);
+    let trust = store.trust();
+    let mut out = io::stdout().lock();
+    match command {
+        PluginsCommand::List => {
+            let mut any = false;
+            for p in &packs.packs {
+                for plugin_decl in &p.plugins {
+                    any = true;
+                    let r = Runnable::plugin(p, plugin_decl);
+                    writeln!(
+                        out,
+                        "{}/{}  plugin, {}\n  {}",
+                        p.id,
+                        plugin_decl.id,
+                        if trust.is_trusted(&r) {
+                            "trusted"
+                        } else {
+                            "not trusted"
+                        },
+                        r.describe()
+                    )?;
+                    for a in &plugin_decl.analyzers {
+                        writeln!(out, "    {:<24} {}", a.name, a.title)?;
+                    }
+                }
+                for tool in &p.tools {
+                    any = true;
+                    let r = Runnable::tool(p, tool);
+                    writeln!(
+                        out,
+                        "{}/{}  tool, {}\n  {}\n    {}",
+                        p.id,
+                        tool.id,
+                        if trust.is_trusted(&r) {
+                            "trusted"
+                        } else {
+                            "not trusted"
+                        },
+                        r.describe(),
+                        tool.title
+                    )?;
+                }
+            }
+            if !any {
+                writeln!(out, "No packs with plugins or tools.")?;
+            }
+            Ok(())
+        }
+        PluginsCommand::Trust { name } => {
+            let (pack_id, id) = name
+                .split_once('/')
+                .ok_or_else(|| io::Error::other("give PACK/ID, as `mlog plugins list` shows"))?;
+            let pack = packs
+                .packs
+                .iter()
+                .find(|p| p.id == pack_id)
+                .ok_or_else(|| io::Error::other(format!("no pack {pack_id:?}")))?;
+            let r = if let Some(p) = pack.plugins.iter().find(|p| p.id == id) {
+                Runnable::plugin(pack, p)
+            } else if let Some(t) = pack.tools.iter().find(|t| t.id == id) {
+                Runnable::tool(pack, t)
+            } else {
+                return Err(io::Error::other(format!(
+                    "{pack_id} has no plugin or tool {id:?}"
+                )));
+            };
+            trust.trust(&r)?;
+            writeln!(out, "Trusted: {}", r.describe())?;
+            Ok(())
+        }
+        PluginsCommand::Run {
+            file,
+            analyzer,
+            trust: trust_it,
+        } => {
+            open_plain(&file)?;
+            let pack = pack_for(&file, None)?
+                .ok_or_else(|| io::Error::other("no pack applies to this file"))?;
+            let pack = std::sync::Arc::new(pack);
+            let found = plugin::analyzers(&pack)
+                .into_iter()
+                .find(|a| a.analyzer.name == analyzer)
+                .ok_or_else(|| {
+                    io::Error::other(format!("pack {} has no analyzer {analyzer:?}", pack.id))
+                })?;
+            let r = Runnable::plugin(&pack, &found.plugin);
+            if !trust.is_trusted(&r) {
+                if !trust_it {
+                    return Err(io::Error::other(format!(
+                        "plugin {}/{} isn't trusted. It runs: {}\nRun again with --trust to \
+                         trust it, or use `mlog plugins trust {}/{}`.",
+                        pack.id,
+                        found.plugin.id,
+                        r.describe(),
+                        pack.id,
+                        found.plugin.id
+                    )));
+                }
+                trust.trust(&r)?;
+            }
+            let workspace = store.plugin_workspace(packs).map_err(io::Error::other)?;
+            let started = findings_now();
+            let outcome = run_with_progress(&workspace, &found, &file)?;
+            let canonical = std::fs::canonicalize(&file)?;
+            let added: Vec<_> = store
+                .findings()
+                .list(&canonical)?
+                .into_iter()
+                .filter(|f| f.id >= started && f.source == found.plugin.id)
+                .collect();
+            print_outcome(&mut out, &outcome, &added)
+        }
+        PluginsCommand::Test { dir, samples } => {
+            let pack = Pack::load(&dir).map_err(io::Error::other)?;
+            let pack = std::sync::Arc::new(packs.resolve_with(pack).map_err(io::Error::other)?);
+            let samples = if samples.is_empty() {
+                let mut found: Vec<PathBuf> = std::fs::read_dir(dir.join("samples"))
+                    .map(|d| {
+                        d.flatten()
+                            .map(|e| e.path())
+                            .filter(|p| p.is_file())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                found.sort();
+                found
+            } else {
+                samples
+            };
+            if samples.is_empty() {
+                return Err(io::Error::other(
+                    "no sample files: give some, or put them in the pack's samples folder",
+                ));
+            }
+            let analyzers = plugin::analyzers(&pack);
+            if analyzers.is_empty() {
+                return Err(io::Error::other(format!("pack {} has no plugins", pack.id)));
+            }
+            // Findings go to a temporary folder; the pack is the only one, so it applies.
+            let scratch =
+                std::env::temp_dir().join(format!("mlog-plugin-test-{}", std::process::id()));
+            let test_store = Store {
+                data: Some(scratch.clone()),
+                ..store.clone()
+            };
+            let only = mlog_core::pack::Packs {
+                packs: vec![(*pack).clone()],
+                problems: Vec::new(),
+            };
+            let workspace = test_store
+                .plugin_workspace(only)
+                .map_err(io::Error::other)?;
+            let mut failures = 0;
+            for sample in &samples {
+                let mut bytes = vec![0u8; pack::DETECT_SAMPLE];
+                let n = Source::open(sample)?.read_uncached(0, &mut bytes)?;
+                let detected = pack.detects(sample, &bytes[..n]);
+                writeln!(
+                    out,
+                    "{}{}",
+                    sample.display(),
+                    if detected {
+                        ""
+                    } else {
+                        "  (the pack doesn't detect it)"
+                    }
+                )?;
+                for a in &analyzers {
+                    write!(out, "  {}: ", a.analyzer.name)?;
+                    out.flush()?;
+                    let started = findings_now();
+                    match run_with_progress(&workspace, a, sample) {
+                        Ok(outcome) => {
+                            let canonical = std::fs::canonicalize(sample)?;
+                            let added: Vec<_> = test_store
+                                .findings()
+                                .list(&canonical)?
+                                .into_iter()
+                                .filter(|f| f.id >= started)
+                                .collect();
+                            print_outcome(&mut out, &outcome, &added)?;
+                        }
+                        Err(e) => {
+                            failures += 1;
+                            writeln!(out, "FAILED\n    {}", e.to_string().replace('\n', "\n    "))?;
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&scratch);
+            if failures > 0 {
+                return Err(io::Error::other(format!("{failures} analyzer runs failed")));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Microseconds since 1970, as finding ids are.
+fn findings_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64)
+}
+
+fn run_with_progress(
+    workspace: &mlog_core::query::Workspace,
+    analyzer: &mlog_core::plugin::Analyzer,
+    file: &Path,
+) -> io::Result<mlog_core::plugin::Outcome> {
+    let show = io::stderr().is_terminal();
+    let events = |e: mlog_core::plugin::Event| match e {
+        mlog_core::plugin::Event::Progress { message, .. } if show => {
+            eprint!(
+                "\r{:70}\r{}",
+                "",
+                message.chars().take(70).collect::<String>()
+            );
+        }
+        mlog_core::plugin::Event::Log(message) => eprintln!("[{}] {message}", analyzer.plugin.id),
+        _ => {}
+    };
+    let outcome =
+        mlog_core::plugin::analyze(workspace, analyzer, file, &events, &AtomicBool::new(false))
+            .map_err(io::Error::other);
+    if show {
+        eprint!("\r{:70}\r", "");
+    }
+    outcome
+}
+
+fn print_outcome(
+    out: &mut impl Write,
+    outcome: &mlog_core::plugin::Outcome,
+    added: &[mlog_core::findings::Finding],
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "{} ({} findings, {} calls answered in {:.2} s, {:.2} s in all)",
+        outcome.summary,
+        format::count(outcome.findings),
+        format::count(outcome.calls),
+        outcome.host_seconds,
+        outcome.seconds
+    )?;
+    for f in added.iter().take(10) {
+        let line = f.line.map_or(String::new(), |l| {
+            format!("line {}: ", format::count(l + 1))
+        });
+        writeln!(out, "    {line}{}", f.title)?;
+    }
+    if added.len() > 10 {
+        writeln!(out, "    and {} more", added.len() - 10)?;
     }
     Ok(())
 }

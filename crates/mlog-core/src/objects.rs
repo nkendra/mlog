@@ -993,13 +993,23 @@ impl ObjectIndex {
     pub fn scan(
         &self,
         cancel: &AtomicBool,
+        f: impl FnMut(&Object, &[u8]) -> bool,
+    ) -> io::Result<()> {
+        self.scan_from(0, cancel, f)
+    }
+
+    /// Like `scan`, from object number `from`.
+    pub fn scan_from(
+        &self,
+        from: u32,
+        cancel: &AtomicBool,
         mut f: impl FnMut(&Object, &[u8]) -> bool,
     ) -> io::Result<()> {
         let mut records = RecordReader::new(&self.rec_path, self.count)?;
         let mut ids = BufReader::with_capacity(1 << 20, File::open(with_ext(&self.base, "ids"))?);
         let mut id = Vec::new();
         let mut at = 0u64;
-        for i in 0..self.count {
+        for i in from..self.count {
             if i % 65_536 == 0 && cancel.load(Ordering::Relaxed) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
             }

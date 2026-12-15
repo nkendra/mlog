@@ -294,6 +294,28 @@ On the inventory, the first version took 25 s: parsing objects' XML with a regex
 with the same results. The reference scan of the export runs at about 2 GB/s, the disk's speed
 for a file larger than memory.
 
+## M8 plugins (2026-12-15)
+
+`mlog plugins test` (release build) on the 2 GiB generated inventory, object index built, file
+in the page cache. Python 3, the `mlog_plugin` helper, pages of 10,000 rows.
+
+| Analyzer | Rows | First 100,000 rows | Total | mlog answering | Calls |
+|---|---|---|---|---|---|
+| Read `Cell` with one attribute, nothing else | 1.27M | 0.84 s | 3.9 s | 3.1 s | 128 |
+| `power-outliers` (median and spread of maxPower) | 1.27M | | 5.5 s | 2.5 s | 150 |
+| `disabled-sites` (cells grouped by site) | 1.27M | | 4.9 s | 2.7 s | 149 |
+
+On the 56.6 GiB export, a table of one NR cell class with two attributes (tens of thousands of
+objects of about 15 KB, spread over the file, which is larger than memory) takes 4.5 s. Reading
+1 MiB from each object's start, as the first version did, read about 1 MiB per object and took
+11 s. Reads now cover only the objects they hold. Most of what remains is walking the records to
+find the class's objects.
+
+The first version took 7.7 s for the plain read (1.1 s for the first 100,000), most of it
+extracting every attribute of each object and looking up each row's line number from scratch.
+Extracting only the attributes asked for, and counting lines on from the previous row, halved
+it. The target was 100,000 rows in under a second.
+
 ## Reproducing
 
 ```sh

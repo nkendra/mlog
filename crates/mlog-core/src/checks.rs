@@ -28,7 +28,7 @@ use crate::findings::Severity;
 use crate::objects::{ObjectIndex, unescape};
 use crate::pack::CheckRule;
 use crate::platform;
-use crate::query::object_attributes;
+use crate::query::AttributeNames;
 
 /// Examples kept per check, by default.
 pub const DEFAULT_EXAMPLES: usize = 200;
@@ -49,12 +49,15 @@ const MAX_ROOTS: usize = 100_000;
 #[derive(Clone, Debug)]
 pub struct Options {
     pub examples: usize,
+    /// How attributes are named, as in the pack.
+    pub names: AttributeNames,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Options {
             examples: DEFAULT_EXAMPLES,
+            names: AttributeNames::default(),
         }
     }
 }
@@ -187,6 +190,7 @@ pub fn run(
             roots: None,
         };
         let ctx = Ctx {
+            names: &options.names,
             index,
             file: &file,
             resolver: &resolver,
@@ -305,7 +309,7 @@ pub fn run(
     groups.sort_unstable();
     let mut duplicates = Tally {
         count: duplicate_paths,
-        examples: Vec::new(),
+        ..Tally::default()
     };
     for (offset, object, n) in groups {
         if duplicates.examples.len() >= limit {
@@ -339,6 +343,19 @@ pub fn run(
     time("references");
 
     for (c, tally) in compiled.iter().zip(tallies) {
+        // A check that never found its attribute checked nothing: most likely the name is
+        // wrong for this file.
+        if let Some(name) = c.test.attribute()
+            && tally.objects > 0
+            && tally.with_attribute == 0
+        {
+            notes.push(format!(
+                "{}: none of the {} objects it applies to has {name}, so it checked nothing. \
+                 Check the name with profile_class (or the pack's attribute_containers).",
+                c.id,
+                grouped(tally.objects)
+            ));
+        }
         results.push(tally.into_result(&c.id, c.title.clone(), c.severity));
     }
     // Paths, for the examples.
@@ -378,6 +395,9 @@ fn class(index: &ObjectIndex, number: u16) -> &str {
 struct Tally {
     count: u64,
     examples: Vec<Violation>,
+    /// For attribute checks: objects checked, and those that had the attribute.
+    objects: u64,
+    with_attribute: u64,
 }
 
 impl Tally {
@@ -392,6 +412,8 @@ impl Tally {
     /// Adds another tally, keeping the first examples of both.
     fn merge(&mut self, other: Tally, limit: usize) {
         self.count += other.count;
+        self.objects += other.objects;
+        self.with_attribute += other.with_attribute;
         self.examples.extend(other.examples);
         self.examples.sort_by_key(|v| v.offset);
         self.examples.truncate(limit);
@@ -437,6 +459,19 @@ enum Test {
     Range(String, f64, f64),
     Pattern(String, Regex),
     RefersBack(String, String),
+}
+
+impl Test {
+    /// The attribute a value test looks at.
+    fn attribute(&self) -> Option<&str> {
+        match self {
+            Test::Values(name, _)
+            | Test::Range(name, ..)
+            | Test::Pattern(name, _)
+            | Test::RefersBack(name, _) => Some(name),
+            Test::Parent(_) | Test::Required(_) => None,
+        }
+    }
 }
 
 impl Compiled {
@@ -524,6 +559,7 @@ struct Task {
 
 /// What the threads checking objects share.
 struct Ctx<'a> {
+    names: &'a AttributeNames,
     index: &'a ObjectIndex,
     file: &'a File,
     resolver: &'a Resolver<'a>,
@@ -549,7 +585,7 @@ impl Ctx<'_> {
         let len = own_end.saturating_sub(start).min(MAX_OWN_BYTES) as usize;
         buf.resize(len, 0);
         let n = read_full_at(self.file, buf, start)?;
-        Ok(parse(&buf[..n]))
+        Ok(parse(self.names, &buf[..n]))
     }
 
     fn check<'a>(
@@ -627,8 +663,8 @@ impl Ctx<'_> {
     }
 }
 
-fn parse(xml: &[u8]) -> Vec<(String, String)> {
-    object_attributes(&String::from_utf8_lossy(xml))
+fn parse(names: &AttributeNames, xml: &[u8]) -> Vec<(String, String)> {
+    names.object_attributes(&String::from_utf8_lossy(xml))
 }
 
 /// Where a task's own XML ends, capped.
@@ -642,6 +678,19 @@ fn values_of<'a>(attrs: &'a [(String, String)], name: &'a str) -> impl Iterator<
         .iter()
         .filter(move |(a, _)| a == name)
         .map(|(_, v)| v.trim())
+}
+
+/// 1234567 as "1,234,567".
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn quoted(v: &str) -> String {
@@ -694,11 +743,18 @@ fn check_batch(
                             let attrs = if together {
                                 let a = ((t.start - first) as usize).min(region.len());
                                 let b = ((task_end(t) - first) as usize).clamp(a, region.len());
-                                parse(&region[a..b])
+                                parse(ctx.names, &region[a..b])
                             } else {
                                 ctx.attributes(t.start, t.own_end, &mut buf)?
                             };
                             for &r in rules.get(&t.class).into_iter().flatten() {
+                                let rule = &ctx.compiled[r];
+                                if let Some(name) = rule.test.attribute() {
+                                    local[r].objects += 1;
+                                    if attrs.iter().any(|(a, _)| a == name) {
+                                        local[r].with_attribute += 1;
+                                    }
+                                }
                                 if let Some(message) =
                                     ctx.check(&ctx.compiled[r], t, &attrs, &mut s)?
                                 {
@@ -1305,6 +1361,11 @@ mod tests {
                 ..rule("carrier-cell", "Carrier")
             },
             rule("nothing", "Antenna"),
+            CheckRule {
+                attribute: Some("power".into()),
+                range: Some([0.0, 60.0]),
+                ..rule("misnamed", "Cell")
+            },
         ];
         let checks: Vec<CheckRule> = checks
             .into_iter()
@@ -1368,6 +1429,13 @@ mod tests {
             ]
         );
         assert!(report.notes[0].contains("no objects of class Antenna"));
+        // No cell has `power`: the check ran but checked nothing, and says so.
+        assert_eq!(get("misnamed").count, 0);
+        assert!(
+            report.notes[1].starts_with("misnamed: none of the 3 objects it applies to has power"),
+            "{:?}",
+            report.notes
+        );
 
         // The table is kept with the index and used again.
         assert!(with_ext(index.base(), "paths").exists());

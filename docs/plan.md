@@ -19,7 +19,7 @@ and the internal packs repo happens alongside the milestone that needs it.
 | **M5 View iteration** ★ | Ongoing | — | From the M3 feedback. Likely: filter stack, context lines, timestamps (go-to-time, histogram), multiple filtered views. | Agreed per iteration. |
 | **M6 XML objects and 3GPP pack** ★ | Core done; review pending | L | Generic XML object index driven by pack rules, saved to the cache. Breadcrumb. Path search, plus class and attribute queries. Object tree. References. Detail pane. Pack discovery v1 (`[packs] paths`, `MLOG_PACK_PATH`, schema v1, `extends`, Packs settings page, `mlog packs list`, `check`, `add`, `update` and `init`, `docs/packs.md`). Create `nkendra/mlog-3gpp` with the bulk CM pack and fictional test files. | On a 20 GB bulk CM export, finding an object by DN pattern and jumping to it takes seconds. The breadcrumb shows the DN at the cursor. References are clickable. **User tests with real files.** |
 | **M7 Claude via MCP** ★ | Done; review pending | M | Query layer, including object tools and check results. Error templates. JSONL and object-class profiles. Redaction. Findings store and audit log. `mlog mcp` and the GUI endpoint. Findings panel. Public Claude Code plugin and generic skills. `mlog setup claude`. Off by default; `team.toml`. | Set up in three steps or fewer. Triage and "review these cells for inconsistent settings" both produce findings in mlog. **User reviews usefulness.** |
-| **M8 Plugins and checks** | In progress | M | Pack rules v2 (parent classes, values and ranges, required attributes, reference consistency). Plugin protocol and host API. Python helper library. Plugin capabilities in the UI and through MCP. `[[tools]]` and `[[decoders]]`. Trust prompts. `mlog plugins test`. `mlog-plugin-authoring` skill. Example plugin. | Claude Code writes a working plugin from a short description, and teammates get it with `git pull`. A Python plugin meets the speed targets. |
+| **M8 Plugins and checks** | Done, pending review | M | Pack rules v2 (parent classes, values and ranges, required attributes, reference consistency). Plugin protocol and host API. Python helper library. Plugin capabilities in the UI and through MCP. `[[tools]]` and `[[decoders]]`. Trust prompts. `mlog plugins test`. `mlog-plugin-authoring` skill. Example plugin. | Claude Code writes a working plugin from a short description, and teammates get it with `git pull`. A Python plugin meets the speed targets. |
 | **M9 Records and tables** ★ | | L | CSV and flat XML record scanners. CSV/TSV table view with filters, sorting and a row detail pane. Object table view. | A multi-GB CSV filters by column. Every cell in a 20 GB export appears in one sortable table. **User tests with real data.** |
 | **M10 gzip v2 (optional)** | Deferred | M | Only if v1's disk use or open time hurts. Checkpoint index, random access, parallel search. | A 20 GB `.gz` opens without a full copy. A random line appears in under 50 ms. |
 | **M11 Decision: in-app assistant** | | M–L | If approved: Messages API client, agent loop, Ask panel, "Triage errors" button, cost display and caps, keychain auth. | Agreed at the gate. |
@@ -202,9 +202,44 @@ generated 2 GiB inventory the counts match independent tallies of every planted 
 memory; the missing references sampled were confirmed absent from the file, and one 3GPP
 containment check fails for every LTE cell because the vendor uses its own parent class, which a
 vendor pack should override by id. The index format went to 2, so indexes are rebuilt once.
-**Left for M8:** the plugin protocol and host API, the Python helper library, `[[tools]]` and
-`[[decoders]]`, trust prompts, `mlog plugins test`, the `mlog-plugin-authoring` skill and an
-example plugin.
+
+
+**2026-12-15, M8 done, pending the user's review.** Part 2, plugins (`plugins.md`):
+
+- **Protocol and host:** JSON-RPC 2.0, one message per line over stdio, both ways
+  (`mlog_core::plugin`). The host API answers from a query workspace that shares the app's
+  open files and indexes, without redaction: lines, search, classes, objects, `mo.table` and
+  findings.
+- **`mlog_plugin`:** a Python helper built into mlog and put on the plugin's `PYTHONPATH`, so
+  plugins need nothing installed.
+- **Pack schema:** `[[plugins]]` with `[[plugins.analyzers]]`, and `[[tools]]` with `{file}`,
+  `{line}` and `{object}` placeholders.
+- **Trust:** keyed by pack, id, command and a fingerprint of the files the command names. mlog
+  asks again after they change.
+- **Where it shows:**
+  - `mlog plugins list|trust|run|test`;
+  - View > Analyzers and View > Tools, with a trust question, a run window, and findings in the
+    panel;
+  - the MCP tool `run_analyzer`, for trusted plugins only and with a redacted result.
+- **Example and skill:** an example plugin with two analyzers and a tool in the example pack,
+  and the `mlog-plugin-authoring` skill.
+- **Speed:** the target of 100,000 table rows in under a second is met (0.8 s; 1.27 million rows
+  in 3.9 s on the 2 GiB inventory). This took extraction that looks only for the attributes
+  asked for: extracting every attribute took twice as long.
+- **Found on the real export:** the 3GPP pack's value checks had checked nothing. That export
+  carries its cells as vendor-specific data, with the attributes inside a container element
+  whose name mlog put in front of every attribute name. Two fixes:
+  - a pack's `attribute_containers` (a name pattern) leaves such elements out of attribute
+    names;
+  - a value check that found its attribute on no object now says so in the notes.
+
+  Most checks now test real values. One still finds none, because the export names that
+  attribute differently, which is for a vendor pack to override.
+- **Real-file speed:** the table of the export's NR cells, which are spread over 56.6 GiB, took
+  11 s until reads were sized to the objects rather than 1 MiB each; it now takes 4.5 s.
+- **Not done:** `[[decoders]]`, search providers, actions and derived columns (with M9), and the
+  exit criterion "Claude Code writes a working plugin from a short description", which needs
+  the user's review.
 
 ## Risks
 

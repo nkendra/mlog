@@ -21,6 +21,7 @@ use crate::findings_ui::{self, FindingsAction};
 use crate::format;
 use crate::log_view::{self, Decor, Highlight, RowSource, ViewStyle};
 use crate::objects_ui::{self, BarAction};
+use crate::plugins_ui::{self, PluginsAction, PluginsView, Request};
 use crate::search_ui;
 use crate::settings_ui::{self, Applied};
 use crate::tab::Tab;
@@ -68,6 +69,9 @@ pub struct MlogApp {
     objects_cache: PathBuf,
     findings: mlog_core::findings::Store,
     findings_open: bool,
+    plugins: PluginsView,
+    /// Answers plugins' calls; made when one first runs.
+    plugin_workspace: Option<Arc<mlog_core::query::Workspace>>,
 }
 
 /// At most one dialog is open at a time.
@@ -115,6 +119,8 @@ impl MlogApp {
             objects_cache,
             findings,
             findings_open: false,
+            plugins: PluginsView::default(),
+            plugin_workspace: None,
         };
         if let Some(problem) = settings_ui::apply(ctx, &app.settings, &mut app.applied) {
             app.error(problem);
@@ -350,8 +356,42 @@ impl MlogApp {
             .as_ref()
             .map(|p| p.checks.clone())
             .unwrap_or_default();
-        objects.checks.start(index, path, rules, notifier);
+        let names = mlog_core::query::AttributeNames::for_pack(objects.pack.as_deref());
+        objects.checks.start(index, path, rules, names, notifier);
         objects.checks.open = true;
+    }
+
+    /// Runs a pack's analyzer or tool on the active tab, asking first if it isn't trusted.
+    fn run_plugin(&mut self, mut request: Request) {
+        if self.plugin_workspace.is_none() {
+            match self.store.plugin_workspace(self.packs.clone()) {
+                Ok(ws) => self.plugin_workspace = Some(Arc::new(ws)),
+                Err(e) => return self.error(e),
+            }
+        }
+        let workspace = self.plugin_workspace.clone().unwrap();
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let Some(doc) = &tab.doc else { return };
+        let snapshot = doc.snapshot();
+        if let Request::Tool { line, object, .. } = &mut request {
+            let at = tab
+                .main
+                .cursor
+                .unwrap_or_else(|| tab.main.viewport.first_row());
+            *line = Some(at);
+            *object = object_at(tab, &snapshot, at);
+        }
+        let trust = self.store.trust();
+        self.plugins.request(
+            request,
+            tab.path.clone(),
+            snapshot,
+            &trust,
+            &workspace,
+            &self.notifier,
+        );
     }
 
     /// Opens Find Objects for the active tab, or says why it can't.
@@ -522,6 +562,14 @@ impl MlogApp {
         {
             self.run_checks();
         }
+        let pack = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| t.objects.as_ref())
+            .and_then(|o| o.pack.clone());
+        if let Some(request) = plugins_ui::menus(ui, pack.as_ref(), self.plugins.running()) {
+            self.run_plugin(request);
+        }
         if ui
             .add_enabled(can_index, egui::Button::new("Index Objects"))
             .on_hover_text("Find the objects in this XML file with generic rules")
@@ -543,7 +591,7 @@ impl MlogApp {
                 has_tab,
                 egui::Button::selectable(self.findings_open, format!("Findings ({findings})")),
             )
-            .on_hover_text("What Claude found in this file")
+            .on_hover_text("What Claude and the pack's analyzers found in this file")
             .clicked()
         {
             self.findings_open = !self.findings_open;
@@ -1452,14 +1500,38 @@ impl MlogApp {
                 None => {}
             }
         }
+        if let Some(workspace) = self.plugin_workspace.clone() {
+            let trust = self.store.trust();
+            match self.plugins.show(ctx, &trust, &workspace, &self.notifier) {
+                Some(PluginsAction::Findings(path)) => {
+                    for (i, tab) in self.tabs.iter_mut().enumerate() {
+                        if tab.path == path {
+                            tab.findings.refresh();
+                            if i == self.active {
+                                self.findings_open = true;
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
     }
 
     /// Finds packs again; open files pick theirs again (their indexes are reused if current).
     fn rescan_packs(&mut self) {
         self.packs = self.store.discover_packs(&self.settings);
+        if !self.plugins.running() {
+            self.plugin_workspace = None;
+        }
         for tab in &mut self.tabs {
             tab.objects = None;
         }
+    }
+
+    #[cfg(test)]
+    pub fn plugins(&self) -> &PluginsView {
+        &self.plugins
     }
 
     #[cfg(test)]
@@ -1478,4 +1550,14 @@ impl Drop for MlogApp {
         self.save_state();
         self.save_settings(true);
     }
+}
+
+/// The path of the object at `line` of the tab, if its objects are indexed.
+fn object_at(tab: &Tab, snapshot: &mlog_core::document::Snapshot, line: u64) -> Option<String> {
+    let index = tab.objects.as_ref()?.index.clone()?;
+    let text = snapshot.lines(line, 1, 64 * 1024).ok()?.pop()?.text;
+    let start = snapshot.line_start(line).ok().flatten()?;
+    let offset = start + (text.len() - text.trim_start().len()) as u64;
+    let object = index.at_offset(offset).ok().flatten()?;
+    index.path(object.index).ok()
 }

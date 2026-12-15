@@ -46,6 +46,7 @@ description = "..."
 extends = "other-pack-id"         # optional: inherit that pack's rules (below)
 min_mlog_version = "0.2.0"        # optional; not checked yet
 skill = "skill-name"              # optional: a Claude Code skill for these files (M7)
+attribute_containers = ["wrap*"]  # optional: elements left out of attribute names (below)
 
 [detect]
 extensions = ["xml", "xml.gz"]    # file name endings, case ignored; empty means any
@@ -168,14 +169,19 @@ refers_back = "carrierRef"            # ...to an object whose carrierRef names t
 - **Attributes** are an object's own XML up to its first child object: the XML attributes of
   its start tag, and elements that hold only text, named by their path below the object with
   `attributes` containers left out (`timers.keepAlive`). An attribute can repeat; each value is
-  tested.
+  tested. A format that wraps attributes in more elements lists them in
+  `attribute_containers` (`*` patterns; a pack inherits its parent's): with `["wrap*"]`,
+  `<attributes><wrapCell><power>` is `power`. An element that holds text keeps its name even
+  if it matches. The same names are used by `profile_class` and by plugins' `mo.table`.
 - `values`, `range` and `pattern` test `attribute` where the object has it; use `required` to
   insist on it. `pattern` must match the whole value. `range` is inclusive, and a value that
   isn't a number fails it.
 - `parent` skips objects at the top, which have no parent.
 - `refers_back` skips references to objects that aren't in the file; the built-in
   `missing-references` check reports those.
-- A check for a class the file doesn't have is noted, not an error.
+- A check for a class the file doesn't have is noted, not an error. So is a value check whose
+  attribute no object of its class has: it checked nothing, and the name is probably wrong for
+  the file (`profile_class` shows the names mlog sees).
 
 mlog also runs three built-in checks on every XML file: `xml-errors` (end tags that don't match
 and elements never closed, found while indexing), `duplicate-paths` (objects that share a path)
@@ -185,6 +191,13 @@ in the file, also tried without a prefix the file doesn't hold, as above).
 Run checks with `mlog check FILE`, with View > Run Checks, or from Claude Code with the
 `run_checks` tool. A 2 GiB file with five checks takes about 6 seconds once its objects are
 indexed; memory stays small.
+
+### Plugins and tools
+
+`[[plugins]]` declare programs that analyze a file through mlog's indexes and report findings,
+each with its `[[plugins.analyzers]]`; `[[tools]]` declare commands run on the current file,
+whose output mlog shows. Both run in the pack's folder, only once the user trusts them. See
+`plugins.md`.
 
 ## Index files
 

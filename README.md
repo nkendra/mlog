@@ -94,6 +94,9 @@ mlog objects export.xml --at 123456       # the path of the object at a byte off
 mlog check export.xml         # XML errors, duplicate paths, broken references, pack checks
 mlog packs list               # pack folders, the packs found, and problems
 mlog packs check DIR [FILE...]   # check a pack, and which files it detects
+mlog plugins list             # the packs' plugins and tools, and whether each is trusted
+mlog plugins run FILE ANALYZER   # run a pack's analyzer; findings go to the findings panel
+mlog plugins test DIR [FILE...]  # for pack authors: every analyzer on sample files
 ```
 
 ## Claude
@@ -110,7 +113,7 @@ mlog setup claude --apply     # turn it on and register `mlog mcp` with Claude C
 ```
 
 Then ask Claude Code, for example, "Use mlog to find out why app.log's requests started
-failing". For skills that guide it (triage, reviewing XML objects, writing packs), install
+failing". For skills that guide it (triage, reviewing XML objects, writing packs and plugins), install
 the `mlog` plugin from this repo, in Claude Code:
 
 ```
@@ -136,6 +139,14 @@ index is saved in the cache folder, so a file opens with its objects at once the
 objects that share a path, references to objects that aren't in the file, and the pack's own
 rules, such as which parent a class needs, required attributes, and allowed values or ranges.
 A 2 GiB file takes a few seconds once indexed.
+
+**Plugins** (View > Analyzers) are programs in a pack, usually short Python scripts, for
+analyses rules can't express, such as outliers across every object of a class. They ask mlog
+for what they need ("every Cell with its maxPower") rather than reading the file, so they stay
+fast on big files, and what they find appears in the findings panel. **Tools** (View > Tools)
+run a command on the current line or object and show its output. mlog runs a plugin or tool
+only after you trust it, and asks again when its script changes. See
+[docs/plugins.md](docs/plugins.md).
 
 ## Test data
 

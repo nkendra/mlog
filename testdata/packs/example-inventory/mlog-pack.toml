@@ -66,3 +66,24 @@ title = "The cell a carrier is reserved by must name the carrier in carrierRef"
 class = "Carrier"
 attribute = "reservedBy"
 refers_back = "carrierRef"
+
+# A code plugin (docs/plugins.md): mlog starts it, and it answers through mlog's indexes. It
+# runs only once you trust it, and again after its script changes.
+[[plugins]]
+id = "inventory-analyzers"
+command = ["python3", "tools/inventory_plugin.py"]
+
+[[plugins.analyzers]]
+name = "power-outliers"
+title = "Cells with unusual maximum power"
+description = "Compares each cell's maxPower with the rest and reports those far from it."
+
+[[plugins.analyzers]]
+name = "disabled-sites"
+title = "Sites whose cells are all disabled"
+
+# A tool: a command run on the current file, whose output mlog shows.
+[[tools]]
+id = "explain-path"
+title = "Explain the object's path"
+command = ["python3", "tools/explain_path.py", "{object}"]

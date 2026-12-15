@@ -10,6 +10,7 @@ use mlog_core::checks::{self, Progress, Report};
 use mlog_core::document::{Notifier, Snapshot};
 use mlog_core::objects::ObjectIndex;
 use mlog_core::pack::CheckRule;
+use mlog_core::query::AttributeNames;
 
 use crate::findings_ui::severity_dot;
 use crate::format;
@@ -53,6 +54,7 @@ impl ChecksView {
         index: Arc<ObjectIndex>,
         path: PathBuf,
         rules: Vec<CheckRule>,
+        names: AttributeNames,
         notifier: Notifier,
     ) {
         let job = CheckJob {
@@ -67,7 +69,10 @@ impl ChecksView {
                 &index,
                 &path,
                 &rules,
-                &checks::Options::default(),
+                &checks::Options {
+                    names,
+                    ..Default::default()
+                },
                 &progress,
                 &cancel,
             );

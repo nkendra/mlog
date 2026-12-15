@@ -46,6 +46,16 @@ pub struct Pack {
     /// rebuild the object index.
     #[serde(default)]
     pub checks: Vec<CheckRule>,
+    /// Elements left out of attribute names, besides `attributes` (`*` patterns): with
+    /// `["wrapper*"]`, `<wrapperX><power>` inside an object is `power`, not `wrapperX.power`.
+    #[serde(default)]
+    pub attribute_containers: Vec<String>,
+    /// Code plugins (`docs/plugins.md`).
+    #[serde(default)]
+    pub plugins: Vec<PluginDecl>,
+    /// Commands to run on the current file, showing their output.
+    #[serde(default)]
+    pub tools: Vec<ToolDecl>,
     /// The folder the pack was read from.
     #[serde(skip)]
     pub dir: PathBuf,
@@ -207,6 +217,44 @@ pub struct ReferenceRule {
     pub elements: Vec<String>,
 }
 
+/// A code plugin: a program mlog starts and talks to with JSON-RPC over stdin and stdout
+/// (`docs/plugins.md`).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PluginDecl {
+    pub id: String,
+    /// The program and its arguments, run in the pack folder, never through a shell. Relative
+    /// paths are relative to the pack folder.
+    pub command: Vec<String>,
+    /// What it can do, listed here so mlog can offer it without starting it.
+    pub analyzers: Vec<AnalyzerDecl>,
+    /// The folder of the pack that declared it.
+    #[serde(skip)]
+    pub dir: PathBuf,
+}
+
+/// An analysis a plugin runs over a file, reporting findings.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AnalyzerDecl {
+    pub name: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// A command run on the current file, whose output mlog shows. In `command`, `{file}`,
+/// `{line}` (from 1) and `{object}` (a path) are replaced.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ToolDecl {
+    pub id: String,
+    pub title: String,
+    pub command: Vec<String>,
+    #[serde(skip)]
+    pub dir: PathBuf,
+}
+
 /// A rule objects of some classes must follow. Each check is one kind: `parent`, `required`,
 /// or `attribute` with one of `values`, `range`, `pattern` or `refers_back`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -322,6 +370,14 @@ impl Pack {
         let mut pack: Pack =
             toml::from_str(&text).map_err(|e| format!("{}: {}", file.display(), e.message()))?;
         pack.dir = dir.to_path_buf();
+        // Plugins run in the pack's folder, shown to the user when asked to trust them.
+        let real = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        for p in &mut pack.plugins {
+            p.dir = real.clone();
+        }
+        for t in &mut pack.tools {
+            t.dir = real.clone();
+        }
         pack.check()
             .map_err(|e| format!("{}: {e}", file.display()))?;
         Ok(pack)
@@ -365,6 +421,43 @@ impl Pack {
                 return Err(format!(
                     "checks[{i}]: another check has the id {:?}",
                     check.id
+                ));
+            }
+        }
+        if self
+            .attribute_containers
+            .iter()
+            .any(|c| c.trim().is_empty())
+        {
+            return Err("attribute_containers: an entry is empty".into());
+        }
+        let mut analyzers: Vec<&str> = Vec::new();
+        for (i, p) in self.plugins.iter().enumerate() {
+            if p.id.trim().is_empty() || p.command.is_empty() || p.command[0].trim().is_empty() {
+                return Err(format!("plugins[{i}]: `id` and `command` are needed"));
+            }
+            if p.analyzers.is_empty() {
+                return Err(format!("plugins[{i}] ({:?}): list its `analyzers`", p.id));
+            }
+            for a in &p.analyzers {
+                if a.name.trim().is_empty() || a.title.trim().is_empty() {
+                    return Err(format!(
+                        "plugins[{i}]: an analyzer needs `name` and `title`"
+                    ));
+                }
+                if analyzers.contains(&a.name.as_str()) {
+                    return Err(format!(
+                        "plugins[{i}]: another analyzer is named {:?}",
+                        a.name
+                    ));
+                }
+                analyzers.push(&a.name);
+            }
+        }
+        for (i, t) in self.tools.iter().enumerate() {
+            if t.id.trim().is_empty() || t.title.trim().is_empty() || t.command.is_empty() {
+                return Err(format!(
+                    "tools[{i}]: `id`, `title` and `command` are needed"
                 ));
             }
         }
@@ -534,6 +627,23 @@ fn inherit(pack: &mut Pack, parent: &Pack) {
         }
     }
     pack.checks = checks;
+    for c in &parent.attribute_containers {
+        if !pack.attribute_containers.contains(c) {
+            pack.attribute_containers.push(c.clone());
+        }
+    }
+    // Plugins and tools keep the folder they were declared in; the pack's own replace the
+    // parent's with the same id.
+    for p in &parent.plugins {
+        if !pack.plugins.iter().any(|q| q.id == p.id) {
+            pack.plugins.push(p.clone());
+        }
+    }
+    for t in &parent.tools {
+        if !pack.tools.iter().any(|q| q.id == t.id) {
+            pack.tools.push(t.clone());
+        }
+    }
 }
 
 fn find_pack_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {

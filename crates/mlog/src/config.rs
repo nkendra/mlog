@@ -60,6 +60,33 @@ impl Store {
         mlog_core::findings::Store::new(dir)
     }
 
+    /// The plugins and tools the user has trusted.
+    pub fn trust(&self) -> mlog_core::plugin::Trust {
+        let path = match &self.data {
+            Some(dir) => dir.join("trusted-plugins.toml"),
+            // Tests: nothing outlives the process.
+            None => std::env::temp_dir()
+                .join(format!("mlog-trusted-plugins-{}.toml", std::process::id())),
+        };
+        mlog_core::plugin::Trust::new(path)
+    }
+
+    /// A query workspace for plugins: no redaction, large pages.
+    pub fn plugin_workspace(
+        &self,
+        packs: mlog_core::pack::Packs,
+    ) -> Result<mlog_core::query::Workspace, String> {
+        mlog_core::query::Workspace::new(mlog_core::query::Options {
+            packs,
+            objects_cache: self.objects_cache(),
+            findings: self.findings(),
+            redact: mlog_core::redact::RedactSettings::none(),
+            limits: mlog_core::query::Limits::for_plugins(),
+            index_wait: std::time::Duration::from_secs(3600),
+            known_files: Vec::new(),
+        })
+    }
+
     /// The audit log of Claude's tool calls.
     pub fn audit_log(&self) -> Option<PathBuf> {
         self.data.as_ref().map(|d| d.join("audit.jsonl"))
