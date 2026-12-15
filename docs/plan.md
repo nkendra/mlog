@@ -72,7 +72,7 @@ disk. A 20 GB export decompresses in about 25 s and the top is readable at once.
 revisited only if disk space becomes a problem.
 
 **2026-12-14, M2 done.** Results are in `benchmarks.md`. All four exit criteria are met on a
-real 56.6 GiB, 897M-line export. Notes:
+real export of tens of GB and hundreds of millions of lines. Notes:
 
 - The user asked to continue through the milestones in one session (commit each to `main`, no
   push), so the M2 and M3 reviews happen together at the end.
@@ -83,7 +83,7 @@ real 56.6 GiB, 897M-line export. Notes:
   (Cmd+L), `G` for the last line, `f` for follow, Cmd+C to copy, Cmd+R to reload.
 - With no current line, the first `j` selects the top line on screen rather than moving past
   it.
-- A real file's index can exceed the 100 MB engine budget (128 MiB for 897M lines). Delta
+- A real file's index can exceed the 100 MB engine budget (over 100 MiB for hundreds of millions of lines). Delta
   encoding would halve it; deferred until it matters.
 
 **2026-12-14, M3 done.** Results are in `benchmarks.md`. All three exit criteria are met.
@@ -103,11 +103,11 @@ Notes:
   With no Quick Find text, `n`/`N` step through the search's matches.
 - `mlog search FILE PATTERN` (with `--count`, `-i`, `-v`, `-F`, `-W`) is the CLI form, used for
   the benchmarks.
-- **For M6:** the 56.6 GiB export holds about 54M objects, an order of
-  magnitude more than the 4M objects the object-index estimate assumed. At 40 bytes per object
-  the index would need about 2 GB, so M6 needs a more compact, disk-backed design.
+- **For M6:** the real export holds tens of millions of objects, an order of magnitude more
+  than the 4M objects the object-index estimate assumed. At 40 bytes per object the index
+  would need GBs of memory, so M6 needs a more compact, disk-backed design.
 - **Possible later improvement:** for a file larger than memory, a search started while
-  indexing reads the file again from disk (17 s plus 18 s for 56.6 GiB). Searching the chunks the
+  indexing reads the file again from disk, doubling the time for the real export. Searching the chunks the
   indexer has just read would make the first search nearly free.
 
 **2026-12-14, M4 done, pending the user's daily use and the `v0.1.0` tag.** Notes:
@@ -138,8 +138,9 @@ Notes:
 `benchmarks.md`; the pack format is in `packs.md`. Notes:
 
 - **Engine:** `mlog_core::objects` builds an on-disk index (24 bytes per object plus the ids,
-  D21) with its own tag scanner (D22): 54M objects from the 56.6 GiB export in 52 s, 2.2 GiB
-  on disk, 16 MB of memory. Path patterns search all 54M objects in under 2.5 s; exact DNs take
+  D21) with its own tag scanner (D22): the real export's tens of millions of objects at
+  1.1 GiB/s, about 4% of the file on disk, 16 MB of memory. Path patterns search them all in
+  under 2.5 s; exact DNs take
   under 0.1 s, so there is no hash table.
 - **Where the index lives:** the platform cache folder, which answers the question left open
   by the gzip decision. It is derived data, about 4% of the file, and can always be rebuilt.
@@ -198,7 +199,7 @@ must be returned; `packs.md`). A sorted path-hash table kept with the index reso
 (D25). Results in `mlog check`, a Checks window (View > Run Checks) and the `run_checks` MCP tool.
 The example pack has five checks, and `mlog-3gpp` has nine from the 3GPP specifications. On the
 generated 2 GiB inventory the counts match independent tallies of every planted problem. On the
-56.6 GiB export: 35 to 45 s (most of it the reference scan at disk speed), under 100 MB of
+real export: 35 to 45 s (most of it the reference scan at disk speed), under 100 MB of
 memory; the missing references sampled were confirmed absent from the file, and one 3GPP
 containment check fails for every LTE cell because the vendor uses its own parent class, which a
 vendor pack should override by id. The index format went to 2, so indexes are rebuilt once.
@@ -235,7 +236,7 @@ vendor pack should override by id. The index format went to 2, so indexes are re
 
   Most checks now test real values. One still finds none, because the export names that
   attribute differently, which is for a vendor pack to override.
-- **Real-file speed:** the table of the export's NR cells, which are spread over 56.6 GiB, took
+- **Real-file speed:** the table of the export's NR cells, which are spread over the whole file, took
   11 s until reads were sized to the objects rather than 1 MiB each; it now takes 4.5 s.
 - **Not done:** `[[decoders]]`, search providers, actions and derived columns (with M9), and the
   exit criterion "Claude Code writes a working plugin from a short description", which needs
@@ -305,7 +306,7 @@ On the real export, every attribute of a class of tens of thousands of objects t
 | Layout cost of long or many visible lines. | Cap per-line layout and cache galleys. |
 | `grep-searcher` doesn't fit incremental, range-based search. | Spike first in M3; fall back to our own chunked engine. |
 | Slow disk reads stall rendering. | Files are local, so synchronous cached reads should do. Add async fetching only if measurements show stalls. |
-| The object index is too large for the biggest exports. | Done in M6: 24 bytes per object on disk, read through a block cache; 2.2 GiB for 54M objects. |
+| The object index is too large for the biggest exports. | Done in M6: 24 bytes per object on disk, read through a block cache; a few GiB for tens of millions of objects. |
 | Exports vary in ways the object rules don't cover. | Rules are declarative and packs can override them. Test against real files in `testdata/private/`. |
 | Python plugins are too slow. | Push whole-file work into Rust and batch results. Measure in M8. |
 | Plugins run code from a shared repo. | Only from paths you added, confirmed on first run and on updates, in separate processes. |

@@ -126,16 +126,17 @@ is opened.
 
 ## M2 results (2026-12-14)
 
-### A real 56.6 GiB export
+### A real export of tens of GB
 
-A pretty-printed XML export (a real file kept out of the repo), 60,782,749,732 bytes:
+A pretty-printed XML export (a real file kept out of the repo), larger than memory. Its exact
+size and counts are left out on purpose:
 
 | Measure | Result |
 |---|---|
-| Lines | 896,802,832 |
+| Lines | hundreds of millions |
 | Longest line | 1,617 bytes |
-| Indexing (`mlog index`, and in the GUI) | 17.4 s, 3.25 GiB/s: the SSD's read speed, since the file is larger than memory |
-| Index memory | 128 MiB (1 checkpoint per 64 lines, 8 bytes each, plus `Vec` growth slack) |
+| Indexing (`mlog index`, and in the GUI) | 3.25 GiB/s: the SSD's read speed, since the file is larger than memory |
+| Index memory | over 100 MiB (1 checkpoint per 64 lines, 8 bytes each, plus `Vec` growth slack) |
 | First screen, from opening to rows drawn | 85 ms, including setting up the GPU in the test harness |
 | One frame after a jump anywhere in the file, cold reads | 0.7 ms on average, 4.2 ms at worst (50 jumps) |
 
@@ -151,9 +152,9 @@ The index for a file this size is over the 100 MB engine budget, which was set f
 
 | Criterion | Result |
 |---|---|
-| A 10 GB file shows its first screen in under 200 ms | 85 ms for a 56.6 GiB file |
+| A 10 GB file shows its first screen in under 200 ms | 85 ms for the real file of tens of GB |
 | Scrolls smoothly | Only visible rows are fetched and laid out; long lines only around the visible columns |
-| Jump to line is instant | Under 5 ms per frame anywhere in a 56.6 GiB file, cold |
+| Jump to line is instant | Under 5 ms per frame anywhere in that file, cold |
 | `tail -f` keeps up with a writer | Follow mode shows appended lines within one poll (250 ms); tested |
 
 ## M3 results (2026-12-14)
@@ -176,15 +177,14 @@ mlog searches its parts in parallel, which is why it beats single-threaded `rg` 
 file. Patterns that match most lines are slower because each matching line costs a regex call.
 The index is built first (0.79 s here); `rg` needs none.
 
-### Search, the 56.6 GiB export (larger than memory)
+### Search, the real export (larger than memory)
 
 | Pattern | Matches | mlog | `rg` 15.1 |
 |---|---|---|---|
-| `-F`, an element tag on 1 line in 17 | 53,891,769 | 18.2 s, 3.1 GiB/s | 18.8 s, same count |
+| `-F`, an element tag on 1 line in 17 | tens of millions | 3.1 GiB/s | 3% slower, same count |
 
 Both run at the SSD's read speed; parallel reads don't go faster than one sequential stream on
-this disk. The 54M matches take 106 MiB as a `MatchSet` (about 2 bytes per match), against
-411 MiB as a `Vec<u64>`.
+this disk. The matches take about 2 bytes each as a `MatchSet`, against 8 as a `Vec<u64>`.
 
 ### The GUI during a search
 
@@ -194,20 +194,20 @@ and scrolls the filtered view while results arrive, timing every frame:
 | File | Matches | Frame time, mean | Frame time, worst |
 |---|---|---|---|
 | 5 GiB log, `ERROR` | 459,838 in 0.4 s | 0.93 ms | 2.11 ms |
-| 56.6 GiB export, an element tag | 53,891,769 in 18.4 s | 0.38 ms | 0.76 ms |
+| real export, an element tag | tens of millions, at disk speed | 0.38 ms | 0.76 ms |
 
 ### Cancelling
 
 `cancel_latency` (an ignored test) starts a search with no matches, cancels it after 200 ms and
 times until every thread has stopped, 10 times: worst 1.8 ms on the cached 5 GiB log, and
-10.8 ms on the 56.6 GiB export read from disk.
+10.8 ms on the real export read from disk.
 
 ### M3 exit criteria
 
 | Criterion | Result |
 |---|---|
 | A literal search over 10 GB runs at close to `rg` speed | Faster than `rg` when cached (15 vs 9 GiB/s); the same when disk-bound |
-| The UI keeps its frame rate | Under 2.2 ms per frame while searching, with 54M results arriving |
+| The UI keeps its frame rate | Under 2.2 ms per frame while searching, with tens of millions of results arriving |
 | A new search cancels the old one in about 50 ms | 2 to 11 ms |
 
 ## M6 results (2026-12-14)
@@ -226,15 +226,15 @@ times until every thread has stopped, 10 times: worst 1.8 ms on the cached 5 GiB
 | `Region=R7,Site=SITE3010,**,Cell=*` anchored | 1 match in 0.02 s, looking at 1,232 objects |
 | Opening the cached index | under 10 ms |
 
-### Object index, the 56.6 GiB export
+### Object index, the real export
 
 With the generic 3GPP pack. The file is larger than memory.
 
 | | |
 |---|---|
-| Objects, classes | 53.9M, 589 |
-| Build | 52.3 s (1.1 GiB/s; CPU-bound, one thread), 16 MB peak memory |
-| Index on disk | 2.2 GiB (3.9% of the file): 1.2 GiB of records, 1 GiB of ids |
+| Objects, classes | tens of millions, hundreds |
+| Build | 1.1 GiB/s (CPU-bound, one thread), 16 MB peak memory |
+| Index on disk | about 4% of the file: 24 bytes of record per object, plus the ids |
 | A one-class pattern over all objects | 2.1 s with the index uncached, 0.7 s cached |
 | Exact DN lookup (10 references from the file) | 60 to 90 ms each, looking at about 1,900 objects |
 
@@ -244,7 +244,7 @@ With the generic 3GPP pack. The file is larger than memory.
 
 | | |
 |---|---|
-| Lines and objects ready | 17.6 s: the line index; the object index opens at once |
+| Lines and objects ready | as soon as the lines are indexed (disk speed); the object index opens at once |
 | Frame after a jump, with the path bar | mean 2.7 ms, worst 6.3 ms (without the bar: 0.4 and 1.0 ms) |
 | Find Objects, a one-class pattern | tens of thousands of paths listed in 2.2 to 2.4 s; worst frame 1.2 ms |
 
@@ -255,7 +255,7 @@ ancestors and their ids, through the index's block cache.
 
 | Criterion | Result |
 |---|---|
-| On a 20 GB bulk CM export, finding an object by DN pattern and jumping to it takes seconds | On 56.6 GiB: 0.7 to 2.4 s for a pattern over 54M objects, under 0.1 s for an exact DN; the jump is immediate |
+| On a 20 GB bulk CM export, finding an object by DN pattern and jumping to it takes seconds | On a real export of tens of GB: 0.7 to 2.4 s for a pattern over tens of millions of objects, under 0.1 s for an exact DN; the jump is immediate |
 | The breadcrumb shows the DN at the cursor | Yes, under 7 ms per frame |
 | References are clickable | Yes, checked when the cursor arrives (under 0.1 s); missing targets flagged |
 | User tests with real files | Pending |
@@ -265,14 +265,14 @@ ancestors and their ids, through the index's block cache.
 `mlog mcp` (release build) driven over stdio by a small MCP client; times include the JSON-RPC
 round trip.
 
-| Tool | 2 GiB generated inventory | 56.6 GiB export |
+| Tool | 2 GiB generated inventory | real export (tens of GB) |
 |---|---|---|
-| `file_info`, first call (indexes the lines) | 0.6 s | 20.0 s |
+| `file_info`, first call (indexes the lines) | 0.6 s | disk speed |
 | `object_classes` (index cached for the export; built for the inventory) | 2.3 s | 0.4 s |
 | `profile_class`, 300 to 500 objects | 0.06 s | 0.6 s (18 KB answer) |
 | `find_objects`, one class | 0.09 s | 1.7 s |
-| `search`, whole file, first page | | 18.6 s |
-| `error_summary`, whole file | 0.5 s | 24.4 s |
+| `search`, whole file, first page | | disk speed |
+| `error_summary`, whole file | 0.5 s | close to disk speed |
 | `get_object`, `object_references` | under 0.15 s | |
 
 A whole-file search runs at disk speed for the export, which is larger than memory; its results
@@ -286,8 +286,8 @@ fits. Times are for the checks only.
 | File | Objects | References | Pack checks | Time | Peak memory |
 |---|---|---|---|---|---|
 | 2 GiB generated inventory | 3.6M | 2.5M | 5 (one two-way) | 6.2 s (path table built: +0.5 s) | 100 MB |
-| 56.6 GiB export | 53.9M | millions | 0 | 45 s, of which the path table 14 s | 77 MB |
-| 56.6 GiB export, table cached | 53.9M | millions | 9 (3GPP) | 35 s, of which references 29 s | under 100 MB |
+| real export (tens of GB) | tens of millions | millions | 0 | 45 s, of which the path table 14 s | 77 MB |
+| real export, table cached | tens of millions | millions | 9 (3GPP) | 35 s, of which references 29 s | under 100 MB |
 
 On the inventory, the first version took 25 s: parsing objects' XML with a regex cost about
 60 µs per object. A byte scanner and one read per batch of nearby objects brought it to 6 s,
@@ -305,7 +305,7 @@ in the page cache. Python 3, the `mlog_plugin` helper, pages of 10,000 rows.
 | `power-outliers` (median and spread of maxPower) | 1.27M | | 5.5 s | 2.5 s | 150 |
 | `disabled-sites` (cells grouped by site) | 1.27M | | 4.9 s | 2.7 s | 149 |
 
-On the 56.6 GiB export, a table of one NR cell class with two attributes (tens of thousands of
+On the real export, a table of one NR cell class with two attributes (tens of thousands of
 objects of about 15 KB, spread over the file, which is larger than memory) takes 4.5 s. Reading
 1 MiB from each object's start, as the first version did, read about 1 MiB per object and took
 11 s. Reads now cover only the objects they hold. Most of what remains is walking the records to

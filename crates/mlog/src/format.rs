@@ -23,7 +23,7 @@ pub fn count_plain(n: u64) -> String {
     n.to_string()
 }
 
-/// A byte size in binary units: `"512 B"`, `"1.5 KiB"`, `"56.61 GiB"`.
+/// A byte size in binary units: `"512 B"`, `"1.50 KiB"`, `"45.0 GiB"`.
 pub fn bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
     if n < 1024 {
@@ -91,11 +91,11 @@ mod tests {
         assert_eq!(digits(0), 1);
         assert_eq!(digits(9), 1);
         assert_eq!(digits(10), 2);
-        assert_eq!(digits(896_802_832), 9);
+        assert_eq!(digits(123_456_789), 9);
         assert_eq!(count(0), "0");
         assert_eq!(count(999), "999");
         assert_eq!(count(1000), "1,000");
-        assert_eq!(count(896_802_832), "896,802,832");
+        assert_eq!(count(123_456_789), "123,456,789");
         assert_eq!(bytes(512), "512 B");
         assert_eq!(bytes(1536), "1.50 KiB");
         assert_eq!(bytes(48_318_382_080), "45.0 GiB");

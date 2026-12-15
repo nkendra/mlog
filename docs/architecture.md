@@ -185,7 +185,7 @@ Dependencies point one way: `mlog` → `mlog-ai` → `mlog-core`. Nothing depend
   `.meta`; after a mismatch it closes the elements left open inside, or ignores an end tag that
   matches nothing. It runs after line indexing, on its own thread, reading 4 MiB at a time;
   both passes are disk-bound on a file larger than memory, so running them one after the other
-  is no slower than together. Memory stays small (16 MB peak for 54M objects): records are
+  is no slower than together. Memory stays small (16 MB peak for tens of millions of objects): records are
   buffered 64K at a time, and the end offset of an object already written is patched in place.
 - **On disk (D21).** An index is three files in the cache folder ("Index files" in `packs.md`),
   named from a hash of the file's path and a hash of its length, modification time, the rules
@@ -197,7 +197,7 @@ Dependencies point one way: `mlog` → `mlog-ai` → `mlog-core`. Nothing depend
   - `.meta`: TOML with counts, class names and what the index was built from. Written last, so
     an index with a `.meta` is complete. An index for the same path with other contents or
     rules is deleted when a new one is built.
-  - 54M objects take 1.2 GiB of records and 1 GiB of ids. They're read through a block cache
+  - Tens of millions of objects take GiBs of records and ids. They're read through a block cache
     (32 MiB), like the file itself, never loaded whole.
 - **Lookup.**
   - *At an offset* (the breadcrumb): binary search for the last object starting at or before
@@ -206,11 +206,11 @@ Dependencies point one way: `mlog` → `mlog-ai` → `mlog-core`. Nothing depend
     a path unless anchored. A single sequential pass over the records runs an NFA over the
     components (a bitmask of states per depth). When no state is left alive below an object, its
     whole subtree is skipped by a binary search for its end, so an anchored pattern looks at a
-    few thousand objects out of 54M. When the format is `{class}<literal>{id}`, the class part
+    few thousand objects out of tens of millions. When the format is `{class}<literal>{id}`, the class part
     is decided per class number before the pass, and ids are read only for objects whose class
     can match.
   - *Exact paths* (references) use the same search, anchored, stopping at the first hit. No
-    hash table is kept; a lookup takes about 60 ms on 54M objects.
+    hash table is kept; a lookup takes about 60 ms on tens of millions of objects.
   - Classes match with or without a prefix that a class override strips (references often keep
     it).
 - **Breadcrumb, references, Find Objects** are in the GUI (section 6).
@@ -252,7 +252,7 @@ Dependencies point one way: `mlog` → `mlog-ai` → `mlog-core`. Nothing depend
     references. One sequential pass over the records checks parents and collects objects with
     attribute rules; their own XML is read in batches and checked on all cores, nearby objects
     with one read. A parallel scan of the file (4 MiB parts) finds reference elements. Only the
-    first examples of each check are kept, so memory stays under 100 MB on 54M objects;
+    first examples of each check are kept, so memory stays under 100 MB on tens of millions of objects;
   - results go to `mlog check`, the Checks window and the `run_checks` MCP tool.
 - **`query`:** the bounded tool API shared by the CLI, MCP and the in-app assistant (section 9).
 - **`transform`:** streaming replace and redact into a new file (section 10).
@@ -685,7 +685,7 @@ possible without a rewrite:
 | D18 | macOS first; Linux and Windows kept possible. | The user's platform; portability rules avoid a rewrite. |
 | D19 | Our own chunked search engine on `regex::bytes`, not `grep-searcher`. | It matched `rg` counts, ran faster than `rg` on cached files (parallel parts) and at disk speed otherwise, and fits checkpoint-aligned parts, inverted ranges and early stops directly. |
 | D20 | Search results as compact `LineSet`s (array or bitmap per 65,536 lines). | A search can match most of a billion lines; a `Vec<u64>` would need gigabytes. |
-| D21 | The object index on disk in the cache folder, 24 bytes per object plus ids, read through a block cache; no path hash table in the index itself. | A real export has 54M objects: 2.2 GiB, too much for memory. Pattern search with subtree skipping answers single exact lookups in about 60 ms; checks, which need millions, build a hash table (D25). The index is derived data, so the cache folder suits it, unlike the gzip copy (D13). |
+| D21 | The object index on disk in the cache folder, 24 bytes per object plus ids, read through a block cache; no path hash table in the index itself. | A real export has tens of millions of objects: GiBs of index, too much for memory. Pattern search with subtree skipping answers single exact lookups in about 60 ms; checks, which need millions, build a hash table (D25). The index is derived data, so the cache folder suits it, unlike the gzip copy (D13). |
 | D22 | Our own XML tag scanner for the object index, not `quick-xml`. | It only needs tags, attributes and an occasional text, and reads 1.1 GiB/s with 16 MB of memory. Object boundaries need byte offsets, which a tag scanner gives directly. |
 | D23 | Find Objects in its own window listing paths, not in the filtered view. | The filtered view lists lines; object results are best read as paths. Find References does fill the filtered view, as a text search. |
 | D24 | Findings reach the GUI through an append-only store the GUI polls, not a live endpoint. | `mlog mcp` runs in Claude Code's process tree, separate from the GUI. A shared file works whether or not the GUI is running, and polling one `stat` a second costs nothing. |
