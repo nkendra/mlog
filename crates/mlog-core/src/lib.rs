@@ -15,6 +15,7 @@ pub mod highlight;
 pub mod index;
 pub mod lineset;
 pub mod marks;
+pub mod object_table;
 pub mod objects;
 pub mod pack;
 pub mod platform;

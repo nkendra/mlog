@@ -110,31 +110,45 @@ pub fn field_text<'a>(record: &'a str, span: Range<usize>, d: &Dialect) -> Cow<'
     Cow::Owned(out)
 }
 
-/// One record's fields, found when first asked for.
+/// A row's cells by column, for filters: found when first asked for.
+pub trait Cells {
+    /// The cell in `column`; empty when the row has none.
+    fn cell(&mut self, column: usize) -> Cow<'_, str>;
+}
+
+/// One record's fields.
 struct Fields<'a> {
     record: &'a str,
+    d: &'a Dialect,
     spans: &'a mut Vec<Range<usize>>,
     ready: bool,
 }
 
 impl<'a> Fields<'a> {
-    fn new(record: &'a str, spans: &'a mut Vec<Range<usize>>) -> Fields<'a> {
+    fn new(record: &'a str, d: &'a Dialect, spans: &'a mut Vec<Range<usize>>) -> Fields<'a> {
         Fields {
             record,
+            d,
             spans,
             ready: false,
         }
     }
 
-    fn get(&mut self, column: usize, d: &Dialect) -> Cow<'a, str> {
+    fn get(&mut self, column: usize) -> Cow<'a, str> {
         if !self.ready {
-            field_spans(self.record, d, self.spans);
+            field_spans(self.record, self.d, self.spans);
             self.ready = true;
         }
         match self.spans.get(column) {
-            Some(span) => field_text(self.record, span.clone(), d),
+            Some(span) => field_text(self.record, span.clone(), self.d),
             None => Cow::Borrowed(""),
         }
+    }
+}
+
+impl Cells for Fields<'_> {
+    fn cell(&mut self, column: usize) -> Cow<'_, str> {
+        self.get(column)
     }
 }
 
@@ -228,19 +242,56 @@ impl Filter {
 
     /// Whether `record` (one record's text, its lines joined with `\n`) passes.
     pub fn matches(&self, record: &str, d: &Dialect, spans: &mut Vec<Range<usize>>) -> bool {
-        let mut fields = Fields::new(record, spans);
-        eval(&self.expr, record, d, &mut fields)
+        let mut fields = Fields::new(record, d, spans);
+        eval(&self.expr, record, &mut fields)
+    }
+
+    /// Whether a row passes: `text` is what text terms search, `cells` its cells.
+    pub fn matches_cells(&self, text: &str, cells: &mut dyn Cells) -> bool {
+        eval(&self.expr, text, cells)
+    }
+
+    /// The columns the filter compares.
+    pub fn columns(&self) -> Vec<usize> {
+        fn walk(e: &Expr, out: &mut Vec<usize>) {
+            match e {
+                Expr::All(v) | Expr::Any(v) => v.iter().for_each(|e| walk(e, out)),
+                Expr::Not(e) => walk(e, out),
+                Expr::Row(_) => {}
+                Expr::Field { column, .. } => {
+                    if !out.contains(column) {
+                        out.push(*column);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.expr, &mut out);
+        out
+    }
+
+    /// Whether the filter searches the row's text.
+    pub fn uses_text(&self) -> bool {
+        fn walk(e: &Expr) -> bool {
+            match e {
+                Expr::All(v) | Expr::Any(v) => v.iter().any(walk),
+                Expr::Not(e) => walk(e),
+                Expr::Row(_) => true,
+                Expr::Field { .. } => false,
+            }
+        }
+        walk(&self.expr)
     }
 }
 
-fn eval(expr: &Expr, record: &str, d: &Dialect, fields: &mut Fields<'_>) -> bool {
+fn eval(expr: &Expr, record: &str, cells: &mut dyn Cells) -> bool {
     match expr {
-        Expr::All(all) => all.iter().all(|e| eval(e, record, d, fields)),
-        Expr::Any(any) => any.iter().any(|e| eval(e, record, d, fields)),
-        Expr::Not(e) => !eval(e, record, d, fields),
+        Expr::All(all) => all.iter().all(|e| eval(e, record, cells)),
+        Expr::Any(any) => any.iter().any(|e| eval(e, record, cells)),
+        Expr::Not(e) => !eval(e, record, cells),
         Expr::Row(re) => re.is_match(record),
         Expr::Field { column, test } => {
-            let cell = fields.get(*column, d);
+            let cell = cells.cell(*column);
             match test {
                 Test::Eq(v) => compare(&cell, v) == Some(Cmp::Equal),
                 Test::Ne(v) => compare(&cell, v) != Some(Cmp::Equal),
@@ -819,6 +870,70 @@ pub fn filter(
     Ok(all)
 }
 
+/// Filters and sorts one table's rows, wherever they come from. Rows are numbered as
+/// [`Rows`] numbers them.
+pub trait Engine: Send + Sync {
+    /// The rows that pass.
+    fn filter(
+        &self,
+        filter: &Filter,
+        progress: &ScanProgress,
+        cancel: &AtomicBool,
+    ) -> io::Result<LineSet>;
+
+    /// The order of `rows` by `key`: positions in `rows`.
+    fn sort(
+        &self,
+        rows: &Rows,
+        key: SortKey,
+        progress: &ScanProgress,
+        cancel: &AtomicBool,
+    ) -> io::Result<Vec<u32>>;
+}
+
+/// A CSV or TSV file's rows: records, header excluded.
+pub struct CsvEngine {
+    pub snapshot: Arc<Snapshot>,
+    pub records: Arc<Records>,
+    pub dialect: Dialect,
+}
+
+impl Engine for CsvEngine {
+    fn filter(
+        &self,
+        f: &Filter,
+        progress: &ScanProgress,
+        cancel: &AtomicBool,
+    ) -> io::Result<LineSet> {
+        filter(
+            &self.snapshot,
+            &self.records,
+            &self.dialect,
+            f,
+            progress,
+            cancel,
+        )
+    }
+
+    fn sort(
+        &self,
+        rows: &Rows,
+        key: SortKey,
+        progress: &ScanProgress,
+        cancel: &AtomicBool,
+    ) -> io::Result<Vec<u32>> {
+        sort(
+            &self.snapshot,
+            &self.records,
+            &self.dialect,
+            rows,
+            key,
+            progress,
+            cancel,
+        )
+    }
+}
+
 // ---- Rows shown -----------------------------------------------------------------------------
 
 /// The records a table shows, in file order: every data record, or a filter's matches.
@@ -985,7 +1100,7 @@ pub fn sort(
             if textual.load(Ordering::Relaxed) {
                 return;
             }
-            let value = Fields::new(text, spans).get(column, d);
+            let value = Fields::new(text, d, spans).get(column);
             let value = value.trim();
             if value.is_empty() {
                 values.push(f64::NAN);
@@ -996,23 +1111,10 @@ pub fn sort(
             }
         },
     )?;
-    let mut order: Vec<u32> = (0..n as u32).collect();
     if !textual.load(Ordering::Relaxed) {
         let values: Vec<f64> = numeric.into_iter().flat_map(|(v, _)| v).collect();
         drop_check(values.len() as u64, n)?;
-        par_sort(&mut order, cancel, |&a, &b| {
-            let (x, y) = (values[a as usize], values[b as usize]);
-            match (x.is_nan(), y.is_nan()) {
-                (true, true) => a.cmp(&b),
-                (true, false) => Cmp::Greater,
-                (false, true) => Cmp::Less,
-                (false, false) => {
-                    let c = x.total_cmp(&y);
-                    if key.descending { c.reverse() } else { c }.then(a.cmp(&b))
-                }
-            }
-        })?;
-        return Ok(order);
+        return sort_values(&SortValues::Numbers(values), key.descending, cancel);
     }
     drop(numeric);
     let parts = pass(
@@ -1023,41 +1125,155 @@ pub fn sort(
         only,
         progress,
         cancel,
-        |_| (Vec::new(), Vec::new(), Vec::new()),
-        |(arena, ends, spans): &mut (Vec<u8>, Vec<u32>, Vec<Range<usize>>), _, text| {
-            let value = Fields::new(text, spans).get(column, d);
-            let value = value.trim().as_bytes();
-            let value = &value[..value.len().min(SORT_KEY_BYTES)];
-            arena.extend(value.iter().map(u8::to_ascii_lowercase));
-            ends.push(arena.len() as u32);
+        |_| (KeyBuilder::text_only(), Vec::new()),
+        |(keys, spans): &mut (KeyBuilder, Vec<Range<usize>>), _, text| {
+            keys.push(&Fields::new(text, d, spans).get(column));
         },
     )?;
-    let total: usize = parts.iter().map(|(a, _, _)| a.len()).sum();
-    if total > u32::MAX as usize {
-        return Err(io::Error::other("The values are too long to sort."));
+    let mut keys = KeyBuilder::text_only();
+    for (part, _) in parts {
+        keys.append(part);
     }
-    let mut arena = Vec::with_capacity(total);
-    let mut starts: Vec<u32> = Vec::with_capacity(n as usize + 1);
-    starts.push(0);
-    for (a, ends, _) in parts {
-        let base = arena.len() as u32;
-        starts.extend(ends.iter().map(|e| base + e));
-        arena.extend_from_slice(&a);
+    drop_check(keys.len() as u64, n)?;
+    sort_values(&keys.finish()?, key.descending, cancel)
+}
+
+/// Sort keys: one value per row.
+pub enum SortValues {
+    /// NaN for an empty value.
+    Numbers(Vec<f64>),
+    /// Lowercased text, row `i` at `arena[starts[i]..starts[i + 1]]`.
+    Text { arena: Vec<u8>, starts: Vec<u32> },
+}
+
+/// Collects sort keys in one pass: numbers while every value is one, and text.
+pub struct KeyBuilder {
+    numbers: Option<Vec<f64>>,
+    arena: Vec<u8>,
+    ends: Vec<u32>,
+}
+
+impl Default for KeyBuilder {
+    fn default() -> Self {
+        KeyBuilder {
+            numbers: Some(Vec::new()),
+            arena: Vec::new(),
+            ends: Vec::new(),
+        }
     }
-    drop_check(starts.len() as u64 - 1, n)?;
-    let value = |p: u32| &arena[starts[p as usize] as usize..starts[p as usize + 1] as usize];
-    par_sort(&mut order, cancel, |&a, &b| {
-        let (x, y) = (value(a), value(b));
-        match (x.is_empty(), y.is_empty()) {
-            (true, true) => a.cmp(&b),
-            (true, false) => Cmp::Greater,
-            (false, true) => Cmp::Less,
-            (false, false) => {
-                let c = x.cmp(y);
-                if key.descending { c.reverse() } else { c }.then(a.cmp(&b))
+}
+
+impl KeyBuilder {
+    /// A builder that keeps only text.
+    pub fn text_only() -> KeyBuilder {
+        KeyBuilder {
+            numbers: None,
+            ..KeyBuilder::default()
+        }
+    }
+
+    pub fn push(&mut self, value: &str) {
+        let value = value.trim();
+        if let Some(numbers) = &mut self.numbers {
+            if value.is_empty() {
+                numbers.push(f64::NAN);
+            } else if let Some(v) = number(value) {
+                numbers.push(v);
+            } else {
+                self.numbers = None;
             }
         }
-    })?;
+        push_text_key(&mut self.arena, value);
+        self.ends.push(self.arena.len() as u32);
+    }
+
+    /// Adds the keys of the rows after this builder's.
+    pub fn append(&mut self, other: KeyBuilder) {
+        match (&mut self.numbers, other.numbers) {
+            (Some(a), Some(b)) => a.extend(b),
+            _ => self.numbers = None,
+        }
+        let base = self.arena.len() as u32;
+        self.ends.extend(other.ends.iter().map(|e| base + e));
+        self.arena.extend_from_slice(&other.arena);
+    }
+
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    pub fn finish(self) -> io::Result<SortValues> {
+        if let Some(numbers) = self.numbers {
+            return Ok(SortValues::Numbers(numbers));
+        }
+        if self.arena.len() > u32::MAX as usize {
+            return Err(io::Error::other("The values are too long to sort."));
+        }
+        let mut starts = Vec::with_capacity(self.ends.len() + 1);
+        starts.push(0);
+        starts.extend(self.ends);
+        Ok(SortValues::Text {
+            arena: self.arena,
+            starts,
+        })
+    }
+}
+
+fn push_text_key(arena: &mut Vec<u8>, value: &str) {
+    let mut value = value.trim();
+    if value.len() > SORT_KEY_BYTES {
+        let mut cut = SORT_KEY_BYTES;
+        while !value.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        value = &value[..cut];
+    }
+    arena.extend(value.bytes().map(|b| b.to_ascii_lowercase()));
+}
+
+/// The rows' order by their keys: positions, empty values last, ties in row order.
+pub fn sort_values(
+    values: &SortValues,
+    descending: bool,
+    cancel: &AtomicBool,
+) -> io::Result<Vec<u32>> {
+    let n = match values {
+        SortValues::Numbers(v) => v.len(),
+        SortValues::Text { starts, .. } => starts.len().saturating_sub(1),
+    };
+    if n as u64 > u64::from(u32::MAX) {
+        return Err(io::Error::other("Too many rows to sort."));
+    }
+    let mut order: Vec<u32> = (0..n as u32).collect();
+    let direction = |c: Cmp| if descending { c.reverse() } else { c };
+    match values {
+        SortValues::Numbers(values) => par_sort(&mut order, cancel, |&a, &b| {
+            let (x, y) = (values[a as usize], values[b as usize]);
+            match (x.is_nan(), y.is_nan()) {
+                (true, true) => a.cmp(&b),
+                (true, false) => Cmp::Greater,
+                (false, true) => Cmp::Less,
+                (false, false) => direction(x.total_cmp(&y)).then(a.cmp(&b)),
+            }
+        })?,
+        SortValues::Text { arena, starts } => {
+            let value =
+                |p: u32| &arena[starts[p as usize] as usize..starts[p as usize + 1] as usize];
+            par_sort(&mut order, cancel, |&a, &b| {
+                let (x, y) = (value(a), value(b));
+                match (x.is_empty(), y.is_empty()) {
+                    (true, true) => a.cmp(&b),
+                    (true, false) => Cmp::Greater,
+                    (false, true) => Cmp::Less,
+                    (false, false) => direction(x.cmp(y)).then(a.cmp(&b)),
+                }
+            })?
+        }
+    }
     Ok(order)
 }
 
@@ -1073,7 +1289,7 @@ fn drop_check(got: u64, want: u64) -> io::Result<()> {
 }
 
 /// Sorts on several threads: chunks sorted at once, then merged in pairs.
-fn par_sort<F>(v: &mut Vec<u32>, cancel: &AtomicBool, cmp: F) -> io::Result<()>
+pub(crate) fn par_sort<F>(v: &mut Vec<u32>, cancel: &AtomicBool, cmp: F) -> io::Result<()>
 where
     F: Fn(&u32, &u32) -> Cmp + Sync,
 {

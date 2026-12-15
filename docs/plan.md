@@ -20,7 +20,7 @@ and the internal packs repo happens alongside the milestone that needs it.
 | **M6 XML objects and 3GPP pack** ★ | Core done; review pending | L | Generic XML object index driven by pack rules, saved to the cache. Breadcrumb. Path search, plus class and attribute queries. Object tree. References. Detail pane. Pack discovery v1 (`[packs] paths`, `MLOG_PACK_PATH`, schema v1, `extends`, Packs settings page, `mlog packs list`, `check`, `add`, `update` and `init`, `docs/packs.md`). Create `nkendra/mlog-3gpp` with the bulk CM pack and fictional test files. | On a 20 GB bulk CM export, finding an object by DN pattern and jumping to it takes seconds. The breadcrumb shows the DN at the cursor. References are clickable. **User tests with real files.** |
 | **M7 Claude via MCP** ★ | Done; review pending | M | Query layer, including object tools and check results. Error templates. JSONL and object-class profiles. Redaction. Findings store and audit log. `mlog mcp` and the GUI endpoint. Findings panel. Public Claude Code plugin and generic skills. `mlog setup claude`. Off by default; `team.toml`. | Set up in three steps or fewer. Triage and "review these cells for inconsistent settings" both produce findings in mlog. **User reviews usefulness.** |
 | **M8 Plugins and checks** | Done, pending review | M | Pack rules v2 (parent classes, values and ranges, required attributes, reference consistency). Plugin protocol and host API. Python helper library. Plugin capabilities in the UI and through MCP. `[[tools]]` and `[[decoders]]`. Trust prompts. `mlog plugins test`. `mlog-plugin-authoring` skill. Example plugin. | Claude Code writes a working plugin from a short description, and teammates get it with `git pull`. A Python plugin meets the speed targets. |
-| **M9 Records and tables** ★ | In progress | L | CSV and flat XML record scanners. CSV/TSV table view with filters, sorting and a row detail pane. Object table view. | A multi-GB CSV filters by column. Every cell in a 20 GB export appears in one sortable table. **User tests with real data.** |
+| **M9 Records and tables** ★ | Done, pending review | L | CSV and flat XML record scanners. CSV/TSV table view with filters, sorting and a row detail pane. Object table view. | A multi-GB CSV filters by column. Every cell in a 20 GB export appears in one sortable table. **User tests with real data.** |
 | **M10 gzip v2 (optional)** | Deferred | M | Only if v1's disk use or open time hurts. Checkpoint index, random access, parallel search. | A 20 GB `.gz` opens without a full copy. A random line appears in under 50 ms. |
 | **M11 Decision: in-app assistant** | | M–L | If approved: Messages API client, agent loop, Ask panel, "Triage errors" button, cost display and caps, keychain auth. | Agreed at the gate. |
 | **M12 Find and replace** | | M | Transform engine. Replace dialog with preview. Redaction presets. Column-scoped replace. | Replacing across 10 GB writes a correct new file, checked against `sed`. |
@@ -257,6 +257,18 @@ Python's `csv` module exactly. Sorting handles up to 10M rows, numerically when 
 a number, and keeps the cursor on its row; 4.3M rows sort in 0.6 s. Clicking a header sorts.
 The header menu sorts, and filters to or excludes the current value. **Left for M9:** XML
 object tables.
+
+**2026-12-15, M9 part 3: object tables.** View > Object Table shows one class's objects as
+rows: path first, then attributes. The columns are sampled from objects spread over the class
+and grow when rows on screen turn up new attributes. Filters and sorts use the same language
+and ordering as CSV tables, run by an engine over the class's objects. On a real export of
+tens of GB, a class of hundreds of thousands of objects lists in 0.6 s, filters (path included)
+in 1.5 s and sorts in 0.9 s, and frames stay under 5 ms. On the generated 2 GiB inventory, the
+filter count matches an independent Python scan. The CSV and object tables now share the
+filter bar and job handling. **Not done:** the flat XML record scanner from the M9 summary
+(records that aren't objects), column statistics (P2), and Claude access to tables (a tool
+over the same engines would be small). **Review:** open a CSV and the real export; try the
+filters, sorting, and the class picker.
 
 ## Risks
 

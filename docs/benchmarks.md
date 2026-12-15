@@ -342,6 +342,27 @@ The filter counts match Python's `csv` module exactly. A sort is one or two pass
 file (numbers first, text if a value isn't a number) plus a parallel sort of `u32`
 positions.
 
+## M9 object tables (2026-12-15)
+
+`mlog table FILE --class CLASS` (release build), files in the page cache, example-inventory
+pack.
+
+| File and class | Rows | Step | Time |
+|---|---|---|---|
+| generated 2 GiB inventory, `Cell` | 1.27M | list the class (one pass over the records) | 0.07 s |
+| | | `maxPower > 40 and operState = DISABLED` (51,531 rows) | 1.12 s |
+| | | `carrierRef ~ Carrier=3$` | 1.17 s |
+| | | sort the 51,531 by `maxPower`, descending | 0.11 s |
+| | | sort all by `path` | 1.60 s |
+| real bulk CM export (tens of GB), a class with hundreds of thousands of objects | | list | 0.6 s |
+| | | filter on `path` | 1.5 s |
+| | | sort by an attribute | 0.9 s |
+| same export, a class with tens of thousands of objects | | filter, then sort | 0.6 s, 0.4 s |
+
+The generated filter's count matches a separate Python scan of the XML. In the GUI on the real
+export (`big_object_table_timing`), frames stay under 5 ms while a class is listed, filtered
+or sorted, and while jumping and scrolling through it.
+
 ## Reproducing
 
 ```sh

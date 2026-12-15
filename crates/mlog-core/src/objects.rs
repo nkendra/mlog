@@ -1027,6 +1027,26 @@ impl ObjectIndex {
         Ok(())
     }
 
+    /// Calls `f` with every object from number `from`, in document order, until it returns
+    /// false. Reads only the records (not the ids), sequentially.
+    pub fn scan_records(
+        &self,
+        from: u32,
+        cancel: &AtomicBool,
+        mut f: impl FnMut(&Object) -> bool,
+    ) -> io::Result<()> {
+        let mut records = RecordReader::new(&self.rec_path, self.count)?;
+        for i in from..self.count {
+            if i % 65_536 == 0 && cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+            if !f(&records.read(i)?) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Where the object's own content ends: at its first child object, or its end.
     pub fn own_end(&self, object: &Object) -> io::Result<u64> {
         if object.index + 1 < self.count {

@@ -1,19 +1,16 @@
 //! CSV and TSV files as tables: finding the records in the background (`mlog_core::table`),
-//! filtering and sorting them (`mlog_core::table_query`), the bars above the table, and the
-//! row detail pane.
+//! the toolbar above the table, and the rows it shows. Filters and sorting are in `table_ui`.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use eframe::egui::{self, RichText, Ui};
 use mlog_core::document::{Notifier, Snapshot};
-use mlog_core::lineset::LineSet;
-use mlog_core::table::{self, Dialect, Records, ScanProgress};
-use mlog_core::table_query::{self, Filter, MAX_SORT_ROWS, RowOrder, Rows, SortKey};
+use mlog_core::table::{self, Dialect, Records};
+use mlog_core::table_query::{CsvEngine, RowOrder, Rows, SortKey};
 
 use crate::format;
+use crate::table_ui::{Job, TableQuery};
 use crate::table_view::{FilterValue, TableRow, TableSource, TableView};
 
 /// Rows sampled for column widths.
@@ -25,82 +22,17 @@ const MAX_LINE: usize = 64 * 1024;
 pub struct CsvTable {
     pub dialect: Dialect,
     notifier: Notifier,
-    snapshot: Option<Arc<Snapshot>>,
     records: Option<Arc<Records>>,
     scan: Option<(Job<Records>, (u64, u64))>,
     /// The snapshot generation and length the records are for.
     scanned: Option<(u64, u64)>,
     pub names: Vec<String>,
     pub view: TableView,
+    pub query: TableQuery,
     pub detail: bool,
     pub error: Option<String>,
     /// The text view's cursor line when the table last followed it.
     pub synced_line: Option<u64>,
-    /// The filter box.
-    pub filter_text: String,
-    /// The filter in force.
-    filter: Option<Filter>,
-    filter_job: Option<Job<LineSet>>,
-    pub filter_error: Option<String>,
-    /// The order asked for.
-    sort: Option<SortKey>,
-    sort_job: Option<(Job<Vec<u32>>, SortKey)>,
-    pub sort_error: Option<String>,
-    /// The rows shown.
-    order: RowOrder,
-    /// How long the last filter or sort took.
-    pub last_took: Option<Duration>,
-}
-
-/// Work on another thread, with progress and a way to stop it.
-struct Job<T> {
-    progress: Arc<ScanProgress>,
-    cancel: Arc<AtomicBool>,
-    result: Arc<Mutex<Option<io::Result<T>>>>,
-    started: Instant,
-}
-
-impl<T: Send + 'static> Job<T> {
-    fn start(
-        notifier: &Notifier,
-        work: impl FnOnce(&ScanProgress, &AtomicBool) -> io::Result<T> + Send + 'static,
-    ) -> Job<T> {
-        let job = Job {
-            progress: Arc::default(),
-            cancel: Arc::default(),
-            result: Arc::default(),
-            started: Instant::now(),
-        };
-        let (progress, cancel, result, notifier) = (
-            job.progress.clone(),
-            job.cancel.clone(),
-            job.result.clone(),
-            notifier.clone(),
-        );
-        std::thread::spawn(move || {
-            let r = work(&progress, &cancel);
-            *result.lock().unwrap() = Some(r);
-            notifier();
-        });
-        job
-    }
-}
-
-impl<T> Job<T> {
-    fn take(&self) -> Option<io::Result<T>> {
-        self.result.lock().unwrap().take()
-    }
-
-    fn fraction(&self) -> f32 {
-        let total = self.progress.total.load(Ordering::Relaxed).max(1);
-        self.progress.bytes.load(Ordering::Relaxed) as f32 / total as f32
-    }
-}
-
-impl<T> Drop for Job<T> {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
 }
 
 /// What the toolbar asks for.
@@ -112,8 +44,8 @@ impl CsvTable {
     pub fn new(dialect: Dialect, notifier: Notifier) -> CsvTable {
         CsvTable {
             dialect,
+            query: TableQuery::new(notifier.clone()),
             notifier,
-            snapshot: None,
             records: None,
             scan: None,
             scanned: None,
@@ -122,15 +54,6 @@ impl CsvTable {
             detail: false,
             error: None,
             synced_line: None,
-            filter_text: String::new(),
-            filter: None,
-            filter_job: None,
-            filter_error: None,
-            sort: None,
-            sort_job: None,
-            sort_error: None,
-            order: RowOrder::default(),
-            last_took: None,
         }
     }
 
@@ -147,11 +70,8 @@ impl CsvTable {
             self.names.clear();
             if !keep_columns {
                 self.view.columns.clear();
-                self.sort = None;
             }
-            self.order = RowOrder::default();
-            self.filter_job = None;
-            self.sort_job = None;
+            self.query.reset(keep_columns);
             self.view.cursor = None;
             self.synced_line = None;
         }
@@ -160,7 +80,6 @@ impl CsvTable {
     /// Takes finished work, and starts finding records when the file has changed and is
     /// indexed.
     pub fn update(&mut self, snapshot: &Arc<Snapshot>, indexing: bool) {
-        self.snapshot = Some(snapshot.clone());
         let finished = self
             .scan
             .as_ref()
@@ -170,53 +89,34 @@ impl CsvTable {
             match result {
                 Ok(records) => {
                     let same_file = self.scanned.is_some_and(|(g, _)| g == key.0);
-                    self.records = Some(Arc::new(records));
+                    let records = Arc::new(records);
+                    self.records = Some(records.clone());
                     self.scanned = Some(key);
                     self.error = None;
                     self.read_names(snapshot);
-                    self.records_changed(same_file);
+                    let engine = CsvEngine {
+                        snapshot: snapshot.clone(),
+                        records,
+                        dialect: self.dialect,
+                    };
+                    let all = self.all_rows();
+                    if self.query.set_engine(
+                        Arc::new(engine),
+                        all,
+                        same_file,
+                        &self.names,
+                        &mut self.view,
+                    ) {
+                        self.synced_line = None;
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => self.error = Some(format!("Can't read the records: {e}")),
             }
         }
-        let filtered = self
-            .filter_job
-            .as_ref()
-            .and_then(|j| j.take().map(|r| (r, j.started)));
-        if let Some((result, started)) = filtered {
-            self.filter_job = None;
-            match result {
-                Ok(set) => {
-                    self.last_took = Some(started.elapsed());
-                    self.set_order(RowOrder::new(Rows::Matching(Arc::new(set))));
-                    self.start_sort();
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => self.filter_error = Some(format!("The filter stopped: {e}")),
-            }
+        if self.query.update(&mut self.view) {
+            self.synced_line = None;
         }
-        let sorted = self
-            .sort_job
-            .as_ref()
-            .and_then(|(j, key)| j.take().map(|r| (r, *key, j.started)));
-        if let Some((result, key, started)) = sorted {
-            self.sort_job = None;
-            match result {
-                Ok(order) => {
-                    self.last_took = Some(started.elapsed());
-                    let mut next = self.order.clone();
-                    next.sorted = Some((key, Arc::new(order)));
-                    self.set_order(next);
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    self.sort_error = Some(e.to_string());
-                    self.sort = None;
-                }
-            }
-        }
-        self.view.sort = self.sort;
         if indexing || self.scan.is_some() {
             return;
         }
@@ -232,30 +132,6 @@ impl CsvTable {
         self.scan = Some((job, key));
     }
 
-    /// New records: every row, filtered and sorted again. When the file only grew, the rows
-    /// shown stay until the new ones are ready.
-    fn records_changed(&mut self, same_file: bool) {
-        let all = self.all_rows();
-        if !same_file || self.filter.is_none() {
-            self.set_order(RowOrder::new(all));
-        }
-        if !same_file {
-            self.sort_job = None;
-        }
-        if let Some(text) = self.filter.as_ref().map(|f| f.text().to_string()) {
-            match Filter::parse(&text, &self.names) {
-                Ok(f) => self.start_filter(f),
-                Err(e) => {
-                    self.filter = None;
-                    self.filter_error = Some(e);
-                    self.start_sort();
-                }
-            }
-        } else {
-            self.start_sort();
-        }
-    }
-
     fn all_rows(&self) -> Rows {
         let len = self.records.as_ref().map_or(0, |r| r.len());
         Rows::All {
@@ -264,125 +140,8 @@ impl CsvTable {
         }
     }
 
-    /// Shows `order`, keeping the cursor on its record when it's still shown.
-    fn set_order(&mut self, order: RowOrder) {
-        let record = self.view.cursor.and_then(|c| self.order.record(c));
-        self.order = order;
-        self.view.cursor = record.and_then(|r| self.order.row_of(r));
-        if let Some(row) = self.view.cursor {
-            self.view.viewport.center_on(row);
-        } else {
-            self.view.viewport.top = 0.0;
-        }
-        // The text view's cursor stays where it was; follow it again if the row moved.
-        if record.is_none() {
-            self.synced_line = None;
-        }
-    }
-
-    /// Filters by the filter box, or shows every row when it's empty.
-    pub fn apply_filter(&mut self) {
-        self.filter_error = None;
-        let text = self.filter_text.trim().to_string();
-        if text.is_empty() {
-            self.clear_filter();
-            return;
-        }
-        match Filter::parse(&text, &self.names) {
-            Ok(f) => self.start_filter(f),
-            Err(e) => self.filter_error = Some(e),
-        }
-    }
-
-    pub fn clear_filter(&mut self) {
-        self.filter_text.clear();
-        self.filter_error = None;
-        let had = self.filter.take().is_some() || self.filter_job.take().is_some();
-        if had {
-            self.set_order(RowOrder::new(self.all_rows()));
-            self.start_sort();
-        }
-    }
-
-    fn start_filter(&mut self, filter: Filter) {
-        self.sort_job = None;
-        self.filter = Some(filter.clone());
-        let (Some(snapshot), Some(records)) = (self.snapshot.clone(), self.records.clone()) else {
-            return;
-        };
-        let dialect = self.dialect;
-        self.filter_job = Some(Job::start(&self.notifier, move |progress, cancel| {
-            table_query::filter(&snapshot, &records, &dialect, &filter, progress, cancel)
-        }));
-    }
-
-    /// Keeps (or drops) the rows with this value, on top of the filter in force.
-    pub fn filter_to(&mut self, f: FilterValue) {
-        let Some(name) = self.names.get(f.column) else {
-            return;
-        };
-        let clause = format!(
-            "{} {} {}",
-            table_query::quote(name),
-            if f.exclude { "!=" } else { "=" },
-            table_query::quote(&f.value)
-        );
-        self.filter_text = match &self.filter {
-            Some(current) if table_query::has_or(current.text()) => {
-                format!("({}) and {clause}", current.text())
-            }
-            Some(current) => format!("{} and {clause}", current.text()),
-            None => clause,
-        };
-        self.apply_filter();
-    }
-
-    /// Sorts by `key`, or shows rows in file order for `None`.
-    pub fn set_sort(&mut self, key: Option<SortKey>) {
-        self.sort = key;
-        self.sort_error = None;
-        self.view.sort = key;
-        if key.is_none() {
-            self.sort_job = None;
-            if self.order.sorted.is_some() {
-                let mut next = self.order.clone();
-                next.sorted = None;
-                self.set_order(next);
-            }
-            return;
-        }
-        if self.filter_job.is_none() {
-            self.start_sort();
-        }
-    }
-
-    fn start_sort(&mut self) {
-        let Some(key) = self.sort else {
-            if self.order.sorted.is_some() {
-                self.order.sorted = None;
-            }
-            return;
-        };
-        if self.order.len() > MAX_SORT_ROWS {
-            self.sort_error = Some(format!(
-                "Sorting is limited to {} rows. Filter the table first.",
-                format::count(MAX_SORT_ROWS)
-            ));
-            self.sort = None;
-            self.view.sort = None;
-            return;
-        }
-        let (Some(snapshot), Some(records)) = (self.snapshot.clone(), self.records.clone()) else {
-            return;
-        };
-        let (dialect, rows) = (self.dialect, self.order.rows.clone());
-        let job = Job::start(&self.notifier, move |progress, cancel| {
-            table_query::sort(&snapshot, &records, &dialect, &rows, key, progress, cancel)
-        });
-        self.sort_job = Some((job, key));
-    }
-
-    /// Column names from the header row (or numbers), and widths from the first rows.
+    /// Column names from the header row (or numbers), and widths from the first and last
+    /// rows.
     fn read_names(&mut self, snapshot: &Snapshot) {
         let Some(records) = &self.records else { return };
         let skip = u64::from(self.dialect.header);
@@ -436,13 +195,7 @@ impl CsvTable {
         if let Some((job, _)) = &self.scan {
             return Some(("Finding records", job.fraction()));
         }
-        if let Some(job) = &self.filter_job {
-            return Some(("Filtering", job.fraction()));
-        }
-        if let Some((job, _)) = &self.sort_job {
-            return Some(("Sorting", job.fraction()));
-        }
-        None
+        self.query.busy()
     }
 
     pub fn records(&self) -> Option<&Arc<Records>> {
@@ -451,7 +204,7 @@ impl CsvTable {
 
     /// Rows shown.
     pub fn row_count(&self) -> u64 {
-        self.order.len()
+        self.query.row_count()
     }
 
     /// Data rows in the file (not counting the header).
@@ -462,26 +215,38 @@ impl CsvTable {
     }
 
     pub fn filtered(&self) -> bool {
-        self.filter.is_some()
+        self.query.filtered()
     }
 
     /// The order the rows are in.
     #[cfg(test)]
     pub fn sort_key(&self) -> Option<SortKey> {
-        self.order.sort_key()
+        self.query.sort_key()
+    }
+
+    pub fn set_sort(&mut self, key: Option<SortKey>) {
+        if self.query.set_sort(key, &mut self.view) {
+            self.synced_line = None;
+        }
+    }
+
+    pub fn filter_to(&mut self, f: FilterValue) {
+        if self.query.filter_to(&self.names, f, &mut self.view) {
+            self.synced_line = None;
+        }
     }
 
     /// The row that holds `line`, or the nearest one shown.
     pub fn row_of_line(&self, line: u64) -> Option<u64> {
         let r = self.records.as_ref()?;
         let line = line.min(r.lines().saturating_sub(1));
-        self.order.row_of(r.record_of_line(line))
+        self.query.order().row_of(r.record_of_line(line))
     }
 
     /// The first line of `row`.
     pub fn line_of_row(&self, row: u64) -> Option<u64> {
         let r = self.records.as_ref()?;
-        Some(r.first_line(self.order.record(row)?))
+        Some(r.first_line(self.query.order().record(row)?))
     }
 
     /// The rows to show and the view to show them in.
@@ -494,7 +259,7 @@ impl CsvTable {
             records,
             dialect: &self.dialect,
             names: &self.names,
-            order: &self.order,
+            order: self.query.order(),
         });
         (source, &mut self.view)
     }
@@ -505,8 +270,24 @@ impl CsvTable {
             records: self.records.as_ref()?,
             dialect: &self.dialect,
             names: &self.names,
-            order: &self.order,
+            order: self.query.order(),
         })
+    }
+
+    /// The filter bar.
+    pub fn filter_bar(&mut self, ui: &mut Ui) {
+        let total = self.total_rows();
+        let busy = self.busy();
+        if crate::table_ui::filter_bar(
+            ui,
+            &mut self.query,
+            &mut self.view,
+            &self.names,
+            total,
+            busy,
+        ) {
+            self.synced_line = None;
+        }
     }
 }
 
@@ -571,111 +352,6 @@ impl TableSource for CsvSource<'_> {
     }
 }
 
-/// The filter bar: the filter box, and what the filter and sort found.
-pub fn filter_bar(ui: &mut Ui, table: &mut CsvTable) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label("Filter");
-        let width = (ui.available_width() * 0.5).clamp(200.0, 640.0);
-        let edit = ui.add(
-            egui::TextEdit::singleline(&mut table.filter_text)
-                .id_salt("csv-filter")
-                .desired_width(width)
-                .hint_text("status = DOWN and value > 500, or text to find in the row"),
-        );
-        let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if edit.changed() {
-            table.filter_error = None;
-        }
-        // An error stays under the box until the filter is changed.
-        if let Some(e) = &table.filter_error {
-            let width = edit.rect.width();
-            egui::Area::new(egui::Id::unique("csv-filter-error"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(edit.rect.left_bottom() + egui::vec2(0.0, 4.0))
-                .show(ui.ctx(), |ui| {
-                    egui::Frame::popup(ui.style())
-                        .stroke(egui::Stroke::new(1.0, ui.visuals().error_fg_color))
-                        .show(ui, |ui| {
-                            ui.set_max_width(width);
-                            ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
-                        });
-                });
-        }
-        edit.on_hover_text(
-            "Columns: = != < <= > >= contains ~ (regex) !~\n\
-             Combine with and, or, not and parentheses.\n\
-             Other text is a regex over the whole row; text in quotes is found as written.\n\
-             #3 is the third column.",
-        );
-        let applied = table.filter.as_ref().map(Filter::text);
-        let changed = applied != Some(table.filter_text.trim());
-        if entered
-            || ui
-                .add_enabled(
-                    changed && !table.filter_text.trim().is_empty(),
-                    egui::Button::new("Apply"),
-                )
-                .clicked()
-        {
-            table.apply_filter();
-        }
-        if ui
-            .add_enabled(
-                table.filter.is_some() || !table.filter_text.is_empty(),
-                egui::Button::new("Clear"),
-            )
-            .clicked()
-        {
-            table.clear_filter();
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(key) = table.sort {
-                if ui
-                    .small_button("×")
-                    .on_hover_text("Back to file order")
-                    .clicked()
-                {
-                    table.set_sort(None);
-                } else {
-                    let name = table.names.get(key.column).cloned().unwrap_or_default();
-                    ui.label(
-                        RichText::new(format!(
-                            "sorted by {name}{}",
-                            if key.descending { ", descending" } else { "" }
-                        ))
-                        .small(),
-                    );
-                }
-            }
-            if let Some((what, fraction)) = table.busy() {
-                ui.add(
-                    egui::ProgressBar::new(fraction)
-                        .desired_width(120.0)
-                        .text(what),
-                );
-            } else if table.filter.is_some() {
-                let mut text = format!(
-                    "{} of {} rows",
-                    format::count(table.row_count()),
-                    format::count(table.total_rows())
-                );
-                if let Some(t) = table.last_took {
-                    text.push_str(&format!(" · {:.2} s", t.as_secs_f64()));
-                }
-                ui.label(RichText::new(text).small());
-            }
-            if let Some(e) = &table.sort_error {
-                ui.add(
-                    egui::Label::new(RichText::new(e).color(ui.visuals().error_fg_color).small())
-                        .truncate(),
-                )
-                .on_hover_text(e);
-            }
-        });
-    });
-}
-
 /// The bar above the table: how the file is read, its size, and the columns.
 pub fn toolbar(ui: &mut Ui, table: &mut CsvTable) -> Option<ToolbarAction> {
     let mut action = None;
@@ -704,30 +380,7 @@ pub fn toolbar(ui: &mut Ui, table: &mut CsvTable) -> Option<ToolbarAction> {
         }
         table.set_dialect(dialect);
         ui.separator();
-        let hidden = table.view.hidden_columns();
-        let label = if hidden > 0 {
-            format!("Columns ({hidden} hidden)")
-        } else {
-            "Columns".to_string()
-        };
-        ui.menu_button(label, |ui| {
-            if ui.button("Show All").clicked() {
-                table.view.show_all_columns();
-            }
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .max_height(360.0)
-                .show(ui, |ui| {
-                    for c in &mut table.view.columns {
-                        let name = table
-                            .names
-                            .get(c.index)
-                            .cloned()
-                            .unwrap_or_else(|| (c.index + 1).to_string());
-                        ui.checkbox(&mut c.visible, name);
-                    }
-                });
-        });
+        crate::table_ui::columns_menu(ui, &mut table.view, &table.names);
         ui.toggle_value(&mut table.detail, "Row Details")
             .on_hover_text("Every field of the current row (Enter or double-click)");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -767,54 +420,14 @@ pub fn detail(ui: &mut Ui, table: &CsvTable, snapshot: &Snapshot) {
         ui.label(RichText::new("Pick a row to see its fields.").weak());
         return;
     };
-    let Some(source) = table.source(snapshot) else {
+    let Some(r) = table.source(snapshot).and_then(|s| s.rows(row, 1).pop()) else {
         return;
     };
-    let Some(r) = source.rows(row, 1).pop() else {
-        return;
-    };
-    ui.horizontal(|ui| {
-        ui.strong(format!("Row {}", format::count(r.original + 1)));
-        ui.label(
-            RichText::new(format!("line {}", format::count(r.line + 1)))
-                .weak()
-                .small(),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .small_button("Copy")
-                .on_hover_text("Copy the fields, tab-separated")
-                .clicked()
-            {
-                ui.ctx().copy_text(r.cells.join("\t"));
-            }
-        });
-    });
-    ui.separator();
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            egui::Grid::new("csv-detail")
-                .num_columns(2)
-                .striped(true)
-                .spacing([10.0, 4.0])
-                .show(ui, |ui| {
-                    let count = r.cells.len().max(table.names.len());
-                    for i in 0..count {
-                        let name = table
-                            .names
-                            .get(i)
-                            .cloned()
-                            .unwrap_or_else(|| (i + 1).to_string());
-                        ui.label(RichText::new(name).weak());
-                        let value = r.cells.get(i).map_or("", String::as_str);
-                        ui.add(
-                            egui::Label::new(RichText::new(value).monospace())
-                                .wrap()
-                                .selectable(true),
-                        );
-                        ui.end_row();
-                    }
-                });
-        });
+    crate::table_ui::detail(
+        ui,
+        &format!("Row {}", format::count(r.original + 1)),
+        &format!("line {}", format::count(r.line + 1)),
+        &table.names,
+        &r.cells,
+    );
 }

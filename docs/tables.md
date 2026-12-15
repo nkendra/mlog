@@ -1,6 +1,7 @@
 # Tables
 
-mlog shows CSV and TSV files as tables. Files named `.csv`, `.tsv` or `.tab` (also before
+mlog shows CSV and TSV files as tables, and the objects of an XML file's class as a table
+([below](#object-tables)). Files named `.csv`, `.tsv` or `.tab` (also before
 `.gz`) open as tables when their first records split into more than one field. View > Table
 View switches any file between table and text, and the table's Text View button goes back to
 the text at the same line.
@@ -91,6 +92,26 @@ order. The column's menu does the same, and the × beside "sorted by" goes back 
 The sort stays when the filter changes, and the cursor stays on its row when that row is still
 shown.
 
+## Object tables
+
+Once an XML file's objects are indexed, View > Object Table shows one class's objects as rows:
+the class of the object at the cursor, or another one from the Class menu (it lists every
+class with its count, and has a search box).
+
+- The first column is the object's path. The others are its attributes: those in its start
+  tag, and the values of elements under it that hold only text, named by their path below the
+  object (leaving out containers such as `attributes`, and those a pack lists in
+  `attribute_containers`). An attribute that repeats shows its values joined with "; ".
+- The columns come from objects spread over the class. An attribute that only rare objects
+  have becomes a column when such an object comes on screen.
+- Filters, sorting, Row Details, marks, and the shared position with the text view work as in
+  CSV tables. Text in a filter (not a column condition) searches the object's own XML: its
+  start tag and attributes, not its children. Moving in the table puts the text view on the
+  object's start tag.
+
+A filter or sort reads every object of the class, on several threads: about a second for a
+million objects in the page cache.
+
 ## From the command line
 
 ```sh
@@ -101,4 +122,8 @@ mlog table data.csv --where 'status = DOWN and value > 990' --sort value --desc
 ```
 
 `--where` takes the same filters as the Filter box, and `--sort` a column name or `#N`. The
-output gives the time each step took.
+output gives the time each step took. For an XML file's objects, name a class:
+
+```sh
+mlog table inventory.xml --class Cell --where 'maxPower > 40 and operState = DISABLED' --sort maxPower --desc
+```

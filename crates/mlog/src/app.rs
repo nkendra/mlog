@@ -21,6 +21,7 @@ use crate::csv_ui;
 use crate::findings_ui::{self, FindingsAction};
 use crate::format;
 use crate::log_view::{self, Decor, Highlight, RowSource, ViewStyle};
+use crate::object_table_ui;
 use crate::objects_ui::{self, BarAction};
 use crate::plugins_ui::{self, PluginsAction, PluginsView, Request};
 use crate::search_ui;
@@ -597,6 +598,28 @@ impl MlogApp {
                 tab.show_as_text();
             } else {
                 tab.show_as_table();
+            }
+        }
+        let (is_object_table, has_objects) =
+            self.tabs.get(self.active).map_or((false, false), |t| {
+                (
+                    t.object_table.is_some(),
+                    t.objects.as_ref().is_some_and(|o| o.index.is_some()),
+                )
+            });
+        if ui
+            .add_enabled(
+                is_object_table || has_objects,
+                egui::Button::selectable(is_object_table, "Object Table"),
+            )
+            .on_hover_text("Show one class of the file's objects as a table (XML, once indexed)")
+            .clicked()
+            && let Some(tab) = self.tabs.get_mut(self.active)
+        {
+            if is_object_table {
+                tab.show_as_text();
+            } else {
+                tab.show_object_table();
             }
         }
         ui.separator();
@@ -1220,6 +1243,16 @@ impl MlogApp {
                 }
             });
 
+        if let Some(table) = tab.object_table.as_ref().filter(|t| t.detail) {
+            egui::Panel::right("object-detail")
+                .resizable(true)
+                .default_size(380.0)
+                .min_size(220.0)
+                .show(ui, |ui| {
+                    ui.add_space(4.0);
+                    object_table_ui::detail(ui, table);
+                });
+        }
         if let Some(table) = tab.table.as_ref().filter(|t| t.detail)
             && let Some(doc) = &tab.doc
         {
@@ -1286,6 +1319,10 @@ impl MlogApp {
                 }
                 if tab.table.is_some() {
                     table_area(ui, tab, full, active, style);
+                    return;
+                }
+                if tab.object_table.is_some() {
+                    object_table_area(ui, tab, full, active, style);
                     return;
                 }
                 let quick_height = if tab.quick.open { 30.0 } else { 0.0 };
@@ -1629,7 +1666,7 @@ fn table_area(ui: &mut Ui, tab: &mut Tab, full: egui::Rect, active: usize, style
         .inner;
     ui.scope_builder(
         egui::UiBuilder::new().max_rect(filter_bar.shrink2(Vec2::new(6.0, 2.0))),
-        |ui| csv_ui::filter_bar(ui, table),
+        |ui| table.filter_bar(ui),
     );
     let failed = table.error.is_some();
     let response = match table.parts(&snapshot) {
@@ -1685,6 +1722,100 @@ fn table_area(ui: &mut Ui, tab: &mut Tab, full: egui::Rect, active: usize, style
         tab.goto_mark(forward);
     }
     if matches!(action, Some(csv_ui::ToolbarAction::ShowText)) {
+        tab.show_as_text();
+    }
+}
+
+/// The main area showing one class of objects: the toolbar, the filter bar and the table,
+/// which follows the text view's cursor and moves it.
+fn object_table_area(
+    ui: &mut Ui,
+    tab: &mut Tab,
+    full: egui::Rect,
+    active: usize,
+    style: &ViewStyle,
+) {
+    let Some(doc) = &tab.doc else { return };
+    let snapshot = doc.snapshot();
+    let marks = tab.marks.clone();
+    let Some(table) = tab.object_table.as_mut() else {
+        return;
+    };
+    if tab.main.cursor != table.synced_line && table.ready() {
+        if let Some(line) = tab.main.cursor
+            && let Some(row) = table.row_of_line(&snapshot, line)
+        {
+            table.view.jump_to_row(row);
+        }
+        table.synced_line = tab.main.cursor;
+    }
+    let (bars, rest) = full.split_top_bottom_at_y(full.top() + 2.0 * TABLE_BAR);
+    let (bar, filter_bar) = bars.split_top_bottom_at_y(bars.top() + TABLE_BAR);
+    ui.painter().rect_filled(bars, 0.0, ui.visuals().panel_fill);
+    let action = ui
+        .scope_builder(
+            egui::UiBuilder::new().max_rect(bar.shrink2(Vec2::new(6.0, 2.0))),
+            |ui| object_table_ui::toolbar(ui, table, &snapshot),
+        )
+        .inner;
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(filter_bar.shrink2(Vec2::new(6.0, 2.0))),
+        |ui| table.filter_bar(ui),
+    );
+    let waiting = if table.error.is_some() {
+        "Can't show the table"
+    } else if table.class.is_none() {
+        "Pick a class above: its objects become the rows."
+    } else {
+        "Listing objects…"
+    };
+    let response = match table.parts() {
+        (Some(source), view) => {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rest), |ui| {
+                table_view::show(
+                    ui,
+                    Id::unique(("object-table", active)),
+                    view,
+                    &source,
+                    style,
+                    &|line| marks.contains(line),
+                )
+            })
+            .inner
+        }
+        (None, _) => {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rest), |ui| {
+                ui.centered_and_justified(|ui| ui.label(waiting));
+            });
+            table_view::TableResponse::default()
+        }
+    };
+    if let Some(row) = response.cursor_moved
+        && let Some(line) = table.line_of_row(&snapshot, row)
+    {
+        tab.main.cursor = Some(line);
+        tab.main.viewport.center_on(line);
+        table.synced_line = Some(line);
+    }
+    if response.activated {
+        table.detail = !table.detail;
+    }
+    if let Some(key) = response.sort {
+        table.set_sort(key);
+    }
+    if let Some(f) = response.filter_value {
+        table.filter_to(f);
+    }
+    if let Some(text) = response.copy {
+        ui.ctx().copy_text(text);
+    }
+    if let Some(line) = response.toggle_mark {
+        tab.toggle_mark(line);
+    }
+    if let Some(forward) = response.goto_mark {
+        tab.goto_mark(forward);
+    }
+    if matches!(action, Some(object_table_ui::ToolbarAction::ShowText)) {
         tab.show_as_text();
     }
 }

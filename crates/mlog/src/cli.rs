@@ -129,6 +129,12 @@ pub enum Command {
         /// Sort in descending order.
         #[arg(long, requires = "sort")]
         desc: bool,
+        /// XML: a table of this class's objects (its path and attributes), not CSV rows.
+        #[arg(long, value_name = "CLASS")]
+        class: Option<String>,
+        /// XML: use this pack folder's rules instead of the pack mlog would pick.
+        #[arg(long, requires = "class")]
+        pack: Option<PathBuf>,
     },
     /// Packs: list the ones mlog finds, or check one.
     Packs {
@@ -232,12 +238,38 @@ pub fn run(command: Command) -> ExitCode {
             file,
             first,
             count,
+            filter,
+            sort,
+            desc,
+            class: Some(class),
+            pack,
+            ..
+        } => object_table_cmd(
+            &file,
+            &class,
+            pack,
+            TableArgs {
+                first,
+                count,
+                delimiter: None,
+                no_header: false,
+                header: false,
+                filter,
+                sort,
+                desc,
+            },
+        ),
+        Command::Table {
+            file,
+            first,
+            count,
             delimiter,
             no_header,
             header,
             filter,
             sort,
             desc,
+            ..
         } => table_cmd(
             &file,
             TableArgs {
@@ -1265,6 +1297,119 @@ fn parse_delimiter(text: &str) -> io::Result<u8> {
             )));
         }
     })
+}
+
+/// `mlog table FILE --class CLASS`: the objects of one class as a table.
+fn object_table_cmd(
+    path: &Path,
+    class: &str,
+    pack_dir: Option<PathBuf>,
+    args: TableArgs,
+) -> io::Result<()> {
+    use mlog_core::document::{Document, DocumentOptions};
+    use mlog_core::object_table::{self, ObjectTable};
+    use mlog_core::table::ScanProgress;
+    use mlog_core::table_query::{self, Engine, Filter, RowOrder, Rows, SortKey};
+    if args.first == 0 {
+        return Err(io::Error::other("rows count from 1"));
+    }
+    open_plain(path)?;
+    let pack = pack_for(path, pack_dir)?;
+    let (rules, rules_name) = rules_of(pack.as_ref());
+    let cache = Store::default_location().objects_cache();
+    let index = open_index(path, &rules, &cache)?;
+    let number = index.class_number(class).ok_or_else(|| {
+        io::Error::other(format!(
+            "no class {class:?}; `mlog objects FILE` and the Objects panel list them"
+        ))
+    })?;
+    let started = Instant::now();
+    let doc = Document::open(path, DocumentOptions::default(), std::sync::Arc::new(|| {}))?;
+    while doc.status().indexing {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let lines_seconds = started.elapsed().as_secs_f64();
+    let (progress, cancel) = (ScanProgress::default(), AtomicBool::new(false));
+    let started = Instant::now();
+    let objects = object_table::class_objects(&index, number, &progress, &cancel)?;
+    let list_seconds = started.elapsed().as_secs_f64();
+    let snapshot = doc.snapshot();
+    let names = mlog_core::query::AttributeNames::for_pack(pack.as_ref());
+    let started = Instant::now();
+    let columns = object_table::sample_columns(&index, &snapshot, &names, &objects, 400)?;
+    let columns_seconds = started.elapsed().as_secs_f64();
+    let table = ObjectTable {
+        index: std::sync::Arc::new(index),
+        snapshot,
+        names,
+        class: number,
+        objects: std::sync::Arc::new(objects),
+        columns,
+    };
+    let mut out = io::stdout().lock();
+    writeln!(out, "rules:    {rules_name}")?;
+    writeln!(
+        out,
+        "rows:     {} objects of {class} (lines indexed in {lines_seconds:.2} s, objects \
+         listed in {list_seconds:.2} s, columns sampled in {columns_seconds:.2} s)",
+        format::count(table.objects.len() as u64)
+    )?;
+    writeln!(out, "columns:  {}", table.columns.join(" | "))?;
+    let mut order = RowOrder::new(table.rows());
+    if let Some(text) = &args.filter {
+        let f = Filter::parse(text, &table.columns).map_err(io::Error::other)?;
+        let started = Instant::now();
+        let set = table.filter(&f, &progress, &cancel)?;
+        writeln!(
+            out,
+            "matching: {} rows in {:.2} s",
+            format::count(set.len()),
+            started.elapsed().as_secs_f64()
+        )?;
+        order = RowOrder::new(Rows::Matching(std::sync::Arc::new(set)));
+    }
+    if let Some(name) = &args.sort {
+        let column = table_query::column(&table.columns, name).map_err(io::Error::other)?;
+        let key = SortKey {
+            column,
+            descending: args.desc,
+        };
+        let started = Instant::now();
+        let sorted = table.sort(&order.rows, key, &progress, &cancel)?;
+        writeln!(
+            out,
+            "sorted:   by {}{} in {:.2} s",
+            table.columns[column],
+            if args.desc { ", descending" } else { "" },
+            started.elapsed().as_secs_f64()
+        )?;
+        order.sorted = Some((key, std::sync::Arc::new(sorted)));
+    }
+    let positions: Vec<u64> = ((args.first - 1)..(args.first - 1 + args.count))
+        .map_while(|row| order.record(row))
+        .collect();
+    let (rows, extra) = table.read(&positions)?;
+    let cell = |s: &str| {
+        if s.chars().count() > 40 {
+            format!("{}…", s.chars().take(39).collect::<String>())
+        } else {
+            s.to_string()
+        }
+    };
+    for row in rows {
+        let cells: Vec<String> = row.cells.iter().map(|c| cell(c)).collect();
+        writeln!(
+            out,
+            "{:>8}  line {}  {}",
+            format::count(row.position + 1),
+            format::count(row.line + 1),
+            cells.join(" | ")
+        )?;
+    }
+    if !extra.is_empty() {
+        writeln!(out, "also seen: {}", extra.join(", "))?;
+    }
+    Ok(())
 }
 
 struct TableArgs {

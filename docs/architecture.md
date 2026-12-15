@@ -363,7 +363,29 @@ through a `Notifier` callback (`Box<dyn Fn() + Send + Sync>`), which the GUI wir
   12 bytes a row plus the keys; 4.3M rows sort in 0.6 s. A `RowOrder` (the rows, plus the
   permutation) maps view rows to records and back, so the cursor follows its row through
   filters and sorts.
-- **XML object tables.** Every object of one class as a row, with its attributes as columns.
+- **XML object tables** (`mlog_core::object_table`, View > Object Table). Every object of one
+  class as a row: its path, then its attributes (start-tag attributes and leaf values, named
+  as `AttributeNames` names them, so a pack's `attribute_containers` apply). A repeated
+  attribute shows its values joined with "; ".
+  - Rows are positions in the class's object list (`u32` object numbers in document order),
+    built by one pass over the index's records: about 0.5 s for tens of millions of objects.
+  - Columns come from up to 400 objects spread over the class (each at a different offset in
+    its stretch, so a repeating pattern can't hide an attribute). An attribute seen later, in
+    rows on screen, becomes a new column at once.
+  - Rows on screen are read on demand: the record, the object's own XML (start tag to first
+    child, at most 256 KiB), its path from the parent's path, and its line. The last 4,096 are
+    cached. A frame takes a few milliseconds anywhere in a tens-of-GB export.
+  - Filters and sorts are the same `table_query` language and ordering, run by an
+    `ObjectTable` engine: a parallel pass over chunks of the class, reading objects that are
+    close together in one read (up to 1 MiB) and parsing only what a filter asks for. Sorting
+    collects numbers and text keys in one pass, since reading the objects again costs more
+    than the memory.
+  - The text view's cursor stays the shared position: the table follows it to the object of
+    the class that holds the cursor line, and moving in the table moves it to the object's
+    start tag.
+  - `mlog table FILE --class CLASS` prints the table, with `--where` and `--sort`.
+  - The CSV and object tables share the filter bar, the job handling (`table_ui::TableQuery`
+    over a `table_query::Engine`), the Columns menu and the detail pane.
 - **DuckDB.** Not part of mlog. It may become a plugin later, if that turns out to be feasible.
 
 ## 8. Packs and plugins

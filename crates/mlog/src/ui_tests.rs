@@ -1453,6 +1453,7 @@ fn csv_tables_filter_and_sort() {
         .table
         .as_mut()
         .unwrap()
+        .query
         .filter_text = "status = DOWN".into();
     harness.run_steps(2);
     harness.get_by_label("Apply").click();
@@ -1534,7 +1535,7 @@ fn csv_tables_filter_and_sort() {
     step_until(&mut harness, "the second filter", ready);
     let table = harness.state().tabs()[0].table.as_ref().unwrap();
     assert_eq!(
-        table.filter_text,
+        table.query.filter_text,
         format!("status = DOWN and region = {region}")
     );
     let both = down.iter().filter(|r| r.fields[2] == region).count() as u64;
@@ -1551,6 +1552,7 @@ fn csv_tables_filter_and_sort() {
         .table
         .as_mut()
         .unwrap()
+        .query
         .filter_text = "state = UP".into();
     harness.run_steps(2);
     harness.get_by_label("Apply").click();
@@ -1558,6 +1560,7 @@ fn csv_tables_filter_and_sort() {
     let table = harness.state().tabs()[0].table.as_ref().unwrap();
     assert!(
         table
+            .query
             .filter_error
             .as_deref()
             .unwrap()
@@ -1575,4 +1578,263 @@ fn csv_tables_filter_and_sort() {
     assert!(!table.filtered());
     assert_eq!(table.row_count(), rows.len() as u64);
     assert!(table.sort_key().is_some());
+}
+
+/// An XML file's objects as a table: the class at the cursor, filters and sorting over its
+/// objects, the cursor kept in step with the text view, and another class picked.
+#[test]
+fn object_tables() {
+    use mlog_core::table_query::SortKey;
+    let dir = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let xml = sample_xml(dir.path(), "inventory.xml", 400_000);
+    let text = std::fs::read_to_string(&xml).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut harness = harness_with(vec![xml.clone()], store_with_packs(config.path()));
+    settle(&mut harness);
+    settle_objects(&mut harness);
+
+    // Put the cursor in the fourth cell, and show the cells as a table.
+    let cells: Vec<u64> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.contains("<type>Cell</type>"))
+        .map(|(i, _)| i as u64 - 1)
+        .collect();
+    type_text(&mut harness, &format!("{}G", cells[3] + 3));
+    harness.get_by_label("View").click();
+    harness.run_steps(2);
+    harness.get_by_label("Object Table").click();
+    let ready = |app: &MlogApp| {
+        app.tabs()[0]
+            .object_table
+            .as_ref()
+            .is_some_and(|t| t.ready() && t.busy().is_none())
+    };
+    step_until(&mut harness, "the object table", ready);
+    harness.run_steps(3);
+    let t = harness.state().tabs()[0].object_table.as_ref().unwrap();
+    assert_eq!(t.class_name(), Some("Cell"));
+    assert_eq!(t.total_rows(), cells.len() as u64);
+    assert_eq!(t.view.cursor, Some(3), "the table follows the text cursor");
+    let col = |t: &crate::object_table_ui::ObjectTableView, name: &str| {
+        t.columns
+            .iter()
+            .position(|c| c == name)
+            .unwrap_or_else(|| panic!("no column {name} in {:?}", t.columns))
+    };
+    let (power, oper) = (col(t, "maxPower"), col(t, "operState"));
+    assert_eq!(t.columns[0], "path");
+
+    // Every object's cells, to check against.
+    let rows: Vec<Vec<String>> = {
+        let source = t.source().unwrap();
+        crate::table_view::TableSource::rows(&source, 0, cells.len() as u64)
+            .into_iter()
+            .map(|r| r.cells)
+            .collect()
+    };
+    assert_eq!(rows.len(), cells.len());
+    assert!(rows[0][0].ends_with("Cell=CELL01"), "{}", rows[0][0]);
+
+    // Filter.
+    harness.state_mut().tabs_mut()[0]
+        .object_table
+        .as_mut()
+        .unwrap()
+        .query
+        .filter_text = "maxPower > 30 and operState = ENABLED".into();
+    harness.run_steps(2);
+    harness.get_by_label("Apply").click();
+    harness.run_steps(2);
+    step_until(&mut harness, "the filter", ready);
+    let want: Vec<usize> = (0..rows.len())
+        .filter(|&i| rows[i][oper] == "ENABLED" && rows[i][power].parse::<u32>().unwrap() > 30)
+        .collect();
+    let t = harness.state().tabs()[0].object_table.as_ref().unwrap();
+    assert_eq!(t.row_count(), want.len() as u64);
+
+    // Sort by clicking the header: ascending, then descending.
+    harness.get_by_label("maxPower").click();
+    harness.run_steps(2);
+    step_until(&mut harness, "the sort", ready);
+    harness.get_by_label("maxPower").click();
+    harness.run_steps(2);
+    step_until(&mut harness, "the sort", ready);
+    let t = harness.state().tabs()[0].object_table.as_ref().unwrap();
+    assert_eq!(
+        t.sort_key(),
+        Some(SortKey {
+            column: power,
+            descending: true
+        })
+    );
+    let mut sorted: Vec<(u32, usize)> = want
+        .iter()
+        .map(|&i| (rows[i][power].parse().unwrap(), i))
+        .collect();
+    sorted.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let source = t.source().unwrap();
+    let shown: Vec<u64> = crate::table_view::TableSource::rows(&source, 0, 5)
+        .iter()
+        .map(|r| r.original)
+        .collect();
+    let expected: Vec<u64> = sorted.iter().take(5).map(|&(_, i)| i as u64).collect();
+    assert_eq!(shown, expected);
+
+    // Moving in the table moves the text view to the object's line.
+    harness.state_mut().tabs_mut()[0]
+        .object_table
+        .as_mut()
+        .unwrap()
+        .view
+        .want_focus = true;
+    harness.run_steps(2);
+    press(&mut harness, Key::Home);
+    harness.run_steps(2);
+    assert_eq!(cursor(&harness), Some(cells[sorted[0].1]));
+    harness.get_by_label("Row Details").click();
+    harness.run_steps(3);
+    screenshot(&mut harness, "object-table");
+
+    // Another class: the sites.
+    {
+        let tab = &mut harness.state_mut().tabs_mut()[0];
+        let snapshot = tab.doc.as_ref().unwrap().snapshot();
+        let t = tab.object_table.as_mut().unwrap();
+        let site = t.index_class("Site").unwrap();
+        t.open_class(site, &snapshot);
+    }
+    step_until(&mut harness, "the sites", ready);
+    let t = harness.state().tabs()[0].object_table.as_ref().unwrap();
+    assert_eq!(t.class_name(), Some("Site"));
+    assert_eq!(
+        t.total_rows(),
+        lines.iter().filter(|l| l.contains("<Site id=")).count() as u64
+    );
+    assert!(!t.query.filtered(), "a new class starts unfiltered");
+
+    // Back to text, at the object's line.
+    harness.get_by_label("Text View").click();
+    harness.run_steps(2);
+    let tab = &harness.state().tabs()[0];
+    assert!(tab.object_table.is_none());
+    assert_eq!(tab.main.cursor, Some(cells[sorted[0].1]));
+}
+
+/// With `MLOG_BIG_XML` and `MLOG_BIG_CLASS` (and packs on `MLOG_PACK_PATH`; optionally
+/// `MLOG_BIG_WHERE` a filter and `MLOG_BIG_SORT` a column): opens the class as an object table
+/// and times listing it, frames while scrolling and jumping, a filter and a sort.
+#[test]
+#[ignore]
+fn big_object_table_timing() {
+    let (Some(path), Some(class)) = (
+        std::env::var_os("MLOG_BIG_XML"),
+        std::env::var("MLOG_BIG_CLASS").ok(),
+    ) else {
+        return;
+    };
+    let mut harness = harness_with(vec![PathBuf::from(path)], Store::default_location());
+    let deadline = Instant::now() + Duration::from_secs(600);
+    let ready = |app: &MlogApp| {
+        app.tabs()[0]
+            .object_table
+            .as_ref()
+            .is_some_and(|t| t.ready() && t.busy().is_none())
+    };
+    let wait = |harness: &mut Harness<'_, MlogApp>, what: &str| {
+        let t = Instant::now();
+        let mut worst = Duration::ZERO;
+        while !ready(harness.state()) {
+            let f = Instant::now();
+            harness.step();
+            worst = worst.max(f.elapsed());
+            assert!(Instant::now() < deadline, "{what} never finished");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        eprintln!(
+            "{what}: {:.2} s, worst frame meanwhile {:.1} ms",
+            t.elapsed().as_secs_f64(),
+            worst.as_secs_f64() * 1000.0
+        );
+    };
+    loop {
+        harness.step();
+        if harness.state().tabs()[0]
+            .objects
+            .as_ref()
+            .is_some_and(|o| o.index.is_some() || o.error.is_some())
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "indexes never finished");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    harness.state_mut().tabs_mut()[0].show_object_table();
+    {
+        let tab = &mut harness.state_mut().tabs_mut()[0];
+        let snapshot = tab.doc.as_ref().unwrap().snapshot();
+        let t = tab.object_table.as_mut().unwrap();
+        let number = t.index_class(&class).expect("no such class");
+        t.open_class(number, &snapshot);
+    }
+    wait(&mut harness, "listing the class");
+    let rows = harness.state().tabs()[0]
+        .object_table
+        .as_ref()
+        .unwrap()
+        .total_rows();
+    eprintln!("{} rows", format::count(rows));
+    let mut worst = Duration::ZERO;
+    let mut total = Duration::ZERO;
+    for i in 0..60u64 {
+        let t = harness.state_mut().tabs_mut()[0]
+            .object_table
+            .as_mut()
+            .unwrap();
+        if i % 2 == 0 {
+            t.view.jump_to_row(rows / 60 * i + 11);
+        } else {
+            t.view.viewport.scroll_by(30.0);
+        }
+        let f = Instant::now();
+        harness.step();
+        worst = worst.max(f.elapsed());
+        total += f.elapsed();
+    }
+    eprintln!(
+        "frames while jumping and scrolling: worst {:.1} ms, mean {:.1} ms",
+        worst.as_secs_f64() * 1000.0,
+        total.as_secs_f64() * 1000.0 / 60.0
+    );
+    if let Ok(filter) = std::env::var("MLOG_BIG_WHERE") {
+        let t = harness.state_mut().tabs_mut()[0]
+            .object_table
+            .as_mut()
+            .unwrap();
+        t.query.filter_text = filter;
+        let columns = t.columns.clone();
+        t.query.apply_filter(&columns, &mut t.view);
+        wait(&mut harness, "the filter");
+        let t = harness.state().tabs()[0].object_table.as_ref().unwrap();
+        eprintln!("{} rows match", format::count(t.row_count()));
+    }
+    if let Ok(name) = std::env::var("MLOG_BIG_SORT") {
+        let t = harness.state_mut().tabs_mut()[0]
+            .object_table
+            .as_mut()
+            .unwrap();
+        let column = t
+            .columns
+            .iter()
+            .position(|c| *c == name)
+            .expect("no such column");
+        t.set_sort(Some(mlog_core::table_query::SortKey {
+            column,
+            descending: true,
+        }));
+        wait(&mut harness, "the sort");
+    }
+    harness.run_steps(2);
+    screenshot(&mut harness, "big-object-table");
 }

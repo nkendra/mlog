@@ -96,6 +96,7 @@ mlog packs list               # pack folders, the packs found, and problems
 mlog packs check DIR [FILE...]   # check a pack, and which files it detects
 mlog table data.csv 1000 20   # a CSV or TSV as a table: dialect, row count, rows 1000 to 1019
 mlog table data.csv --where 'status = DOWN' --sort value --desc   # filter and sort
+mlog table export.xml --class Cell --where 'maxPower > 40'         # an XML class as a table
 mlog plugins list             # the packs' plugins and tools, and whether each is trusted
 mlog plugins run FILE ANALYZER   # run a pack's analyzer; findings go to the findings panel
 mlog plugins test DIR [FILE...]  # for pack authors: every analyzer on sample files
@@ -110,7 +111,9 @@ them; View > Table View shows any file as a table. Quoted fields may hold delimi
 newlines. The Filter box keeps the rows that pass a filter such as
 `status = DOWN and value > 500`, and clicking a header sorts by that column (see
 [docs/tables.md](docs/tables.md)). Search, marks and Go to Line work as in the text view, and
-Text View goes back to the same line.
+Text View goes back to the same line. For an indexed XML file, View > Object Table shows one
+class's objects the same way: their paths and attributes as columns, filtered and sorted
+over the whole class.
 
 ## Claude
 

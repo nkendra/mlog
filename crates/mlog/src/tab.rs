@@ -16,6 +16,7 @@ use crate::csv_ui::CsvTable;
 use crate::findings_ui::FindingsView;
 use crate::format;
 use crate::log_view::{LogViewState, MAX_LAYOUT_BYTES, Row, RowSource};
+use crate::object_table_ui::ObjectTableView;
 use crate::objects_ui::ObjectsState;
 use crate::search_ui::{FilteredRows, QuickFind, SearchState};
 
@@ -39,6 +40,8 @@ pub struct Tab {
     pub findings: FindingsView,
     /// The file shown as a table (CSV, TSV), in place of the text view.
     pub table: Option<CsvTable>,
+    /// One class of the file's objects shown as a table, in place of the text view.
+    pub object_table: Option<ObjectTableView>,
     /// Whether the file's name and start were looked at for a table.
     table_checked: bool,
     /// The snapshot generation the views were set up for. A reload starts a new one.
@@ -112,6 +115,7 @@ impl Tab {
             objects: None,
             findings: FindingsView::default(),
             table: None,
+            object_table: None,
             table_checked: false,
             generation: 0,
             gunzip,
@@ -164,9 +168,13 @@ impl Tab {
                 t.view.cursor = None;
                 t.synced_line = None;
             }
+            self.object_table = None;
         }
         if let Some(t) = &mut self.table {
             t.update(&snapshot, indexing);
+        }
+        if let Some(t) = &mut self.object_table {
+            t.update(&snapshot);
         }
         if let Some(objects) = &mut self.objects
             && let Some(doc) = &self.doc
@@ -249,9 +257,43 @@ impl Tab {
         self.table_checked = true;
     }
 
+    /// Shows one class of the file's objects as a table: the class of the object at the
+    /// cursor. Needs the object index.
+    pub fn show_object_table(&mut self) {
+        if self.object_table.is_some() {
+            return;
+        }
+        let (Some(doc), Some(objects)) = (&self.doc, &self.objects) else {
+            return;
+        };
+        let Some(index) = objects.index.clone() else {
+            return;
+        };
+        let snapshot = doc.snapshot();
+        let line = self
+            .main
+            .cursor
+            .unwrap_or_else(|| self.main.viewport.first_row());
+        self.main.cursor = Some(line);
+        let class = snapshot
+            .line_start(line)
+            .ok()
+            .flatten()
+            .and_then(|offset| crate::object_table_ui::class_at(&index, offset));
+        let names = mlog_core::query::AttributeNames::for_pack(objects.pack.as_deref());
+        self.table = None;
+        self.object_table = Some(ObjectTableView::new(
+            index,
+            names,
+            self.notifier.clone(),
+            class,
+            &snapshot,
+        ));
+    }
+
     /// Back to lines of text, at the table's current row.
     pub fn show_as_text(&mut self) {
-        if self.table.take().is_some()
+        if (self.table.take().is_some() | self.object_table.take().is_some())
             && let Some(line) = self.main.cursor
         {
             self.main.jump_to_row(line);
@@ -532,6 +574,14 @@ impl Tab {
                 let index = snapshot.index.read().unwrap();
                 (index.len(), index.scanned_to())
             };
+            if let Some(t) = self.object_table.as_ref().filter(|t| t.ready()) {
+                parts.push(format!(
+                    "{} of {} {} objects",
+                    format::count(t.row_count()),
+                    format::count(t.total_rows()),
+                    t.class_name().unwrap_or("")
+                ));
+            }
             match self.table.as_ref().filter(|t| t.records().is_some()) {
                 Some(t) if t.filtered() => parts.push(format!(
                     "{} of {} rows, {} lines",

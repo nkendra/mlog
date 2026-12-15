@@ -13,11 +13,13 @@ mod csv_ui;
 mod findings_ui;
 mod format;
 mod log_view;
+mod object_table_ui;
 mod objects_ui;
 mod plugins_ui;
 mod search_ui;
 mod settings_ui;
 mod tab;
+mod table_ui;
 mod table_view;
 #[cfg(test)]
 mod ui_tests;
