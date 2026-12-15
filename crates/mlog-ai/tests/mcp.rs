@@ -85,6 +85,7 @@ async fn claude_can_triage_a_log_through_mcp() {
         "find_objects",
         "get_object",
         "profile_class",
+        "run_checks",
         "add_finding",
         "add_mark",
     ] {
@@ -188,5 +189,50 @@ async fn claude_can_triage_a_log_through_mcp() {
     assert_eq!(entries[5]["ok"], false);
     assert!(entries[1]["bytes"].as_u64().unwrap() > 100);
 
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_can_check_xml_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let xml = dir.path().join("inventory.xml");
+    std::fs::write(
+        &xml,
+        "<inventory>\n  <Site id=\"S1\">\n    <Cell id=\"C1\"/>\n    <Cell id=\"C1\"/>\n  \
+         </Site>\n  <Site id=\"S2\"><x></y></Site>\n</inventory>\n",
+    )
+    .unwrap();
+    let path = xml.to_str().unwrap();
+    let (server_end, client_end) = tokio::io::duplex(1 << 16);
+    let server = server(dir.path());
+    tokio::spawn(async move {
+        server
+            .serve(server_end)
+            .await
+            .unwrap()
+            .waiting()
+            .await
+            .unwrap();
+    });
+    let client = ().serve(client_end).await.unwrap();
+    let r = client
+        .call_tool(call("run_checks", json!({ "path": path })))
+        .await
+        .unwrap();
+    let answer: Value = serde_json::from_str(text(&r)).unwrap();
+    assert_eq!(answer["earlier_run"], false);
+    let failed = answer["failed"].as_array().unwrap();
+    let ids: Vec<&str> = failed.iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["xml-errors", "duplicate-paths"]);
+    let duplicate = &failed[1]["examples"][0];
+    assert_eq!(duplicate["line"], 4);
+    assert_eq!(duplicate["object"], "Site=S1,Cell=C1");
+    assert_eq!(failed[0]["examples"][0]["line"], 6);
+    // A second call returns the same results without running again.
+    let r = client
+        .call_tool(call("run_checks", json!({ "path": path, "examples": 1 })))
+        .await
+        .unwrap();
+    assert!(text(&r).contains("\"earlier_run\":true"));
     client.cancel().await.unwrap();
 }

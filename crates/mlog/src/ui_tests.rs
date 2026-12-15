@@ -1173,3 +1173,58 @@ fn findings_from_claude_appear() {
     assert!(harness.state().tabs()[0].findings.list.is_empty());
     assert!(findings.list(&file).unwrap().is_empty());
 }
+
+#[test]
+fn checks_find_planted_problems() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let xml = sample_xml(dir.path(), "inventory.xml", 400_000);
+    let text = std::fs::read_to_string(&xml).unwrap();
+    let mut harness = harness_with(vec![xml.clone()], store_with_packs(config.path()));
+    settle(&mut harness);
+    settle_objects(&mut harness);
+
+    harness.get_by_label("View").click();
+    harness.run_steps(2);
+    harness.get_by_label("Run Checks").click();
+    step_until(&mut harness, "the checks", |app| {
+        app.tabs()[0]
+            .objects
+            .as_ref()
+            .is_some_and(|o| o.checks.report.is_some())
+    });
+    let report = harness.state().tabs()[0]
+        .objects
+        .as_ref()
+        .unwrap()
+        .checks
+        .report
+        .clone()
+        .unwrap();
+    let count = |id: &str| report.results.iter().find(|r| r.id == id).unwrap().count;
+    // mlog-gen plants powers of 99999 and references to carrier 99.
+    assert_eq!(
+        count("cell-max-power"),
+        text.matches("<maxPower>99999</maxPower>").count() as u64
+    );
+    assert!(count("missing-references") >= text.matches("Carrier=99<").count() as u64);
+    assert!(count("missing-references") > 0 && count("cell-max-power") > 0);
+    assert_eq!(count("xml-errors"), 0);
+    screenshot(&mut harness, "checks");
+
+    // An example goes to its line.
+    let first = &report
+        .results
+        .iter()
+        .find(|r| r.count > 0)
+        .unwrap()
+        .examples[0];
+    let line = text[..first.offset as usize].matches('\n').count() as u64;
+    harness
+        .get_all_by_label(&format!("line {}", line + 1))
+        .next()
+        .unwrap()
+        .click();
+    harness.run_steps(3);
+    assert_eq!(cursor(&harness), Some(line));
+}

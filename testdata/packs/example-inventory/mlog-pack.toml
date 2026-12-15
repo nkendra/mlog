@@ -32,3 +32,37 @@ elements = ["*Ref", "reservedBy"]
 pattern = "<operState>DISABLED</operState>"
 mode = "fixed"
 background = "#5a2626"
+
+# Checks: run with `mlog check FILE`, View > Run Checks, or Claude's run_checks tool. mlog-gen
+# plants a few problems for them to find.
+[[checks]]
+id = "cell-parent"
+title = "Cells must be inside a controller"
+class = "Cell"
+parent = "Controller"
+severity = "error"
+
+[[checks]]
+id = "cell-required"
+class = "Cell"
+required = ["cellId", "carrierRef", "adminState"]
+
+[[checks]]
+id = "cell-max-power"
+class = "Cell"
+attribute = "maxPower"
+range = [0, 60]
+severity = "error"
+
+[[checks]]
+id = "cell-bandwidth"
+class = "Cell"
+attribute = "bandwidth"
+values = ["20", "40", "60", "100"]
+
+[[checks]]
+id = "carrier-reserved-by"
+title = "The cell a carrier is reserved by must name the carrier in carrierRef"
+class = "Carrier"
+attribute = "reservedBy"
+refers_back = "carrierRef"

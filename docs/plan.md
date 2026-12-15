@@ -19,7 +19,7 @@ and the internal packs repo happens alongside the milestone that needs it.
 | **M5 View iteration** ★ | Ongoing | — | From the M3 feedback. Likely: filter stack, context lines, timestamps (go-to-time, histogram), multiple filtered views. | Agreed per iteration. |
 | **M6 XML objects and 3GPP pack** ★ | Core done; review pending | L | Generic XML object index driven by pack rules, saved to the cache. Breadcrumb. Path search, plus class and attribute queries. Object tree. References. Detail pane. Pack discovery v1 (`[packs] paths`, `MLOG_PACK_PATH`, schema v1, `extends`, Packs settings page, `mlog packs list`, `check`, `add`, `update` and `init`, `docs/packs.md`). Create `nkendra/mlog-3gpp` with the bulk CM pack and fictional test files. | On a 20 GB bulk CM export, finding an object by DN pattern and jumping to it takes seconds. The breadcrumb shows the DN at the cursor. References are clickable. **User tests with real files.** |
 | **M7 Claude via MCP** ★ | Done; review pending | M | Query layer, including object tools and check results. Error templates. JSONL and object-class profiles. Redaction. Findings store and audit log. `mlog mcp` and the GUI endpoint. Findings panel. Public Claude Code plugin and generic skills. `mlog setup claude`. Off by default; `team.toml`. | Set up in three steps or fewer. Triage and "review these cells for inconsistent settings" both produce findings in mlog. **User reviews usefulness.** |
-| **M8 Plugins and checks** | | M | Pack rules v2 (parent classes, values and ranges, required attributes, reference consistency). Plugin protocol and host API. Python helper library. Plugin capabilities in the UI and through MCP. `[[tools]]` and `[[decoders]]`. Trust prompts. `mlog plugins test`. `mlog-plugin-authoring` skill. Example plugin. | Claude Code writes a working plugin from a short description, and teammates get it with `git pull`. A Python plugin meets the speed targets. |
+| **M8 Plugins and checks** | In progress | M | Pack rules v2 (parent classes, values and ranges, required attributes, reference consistency). Plugin protocol and host API. Python helper library. Plugin capabilities in the UI and through MCP. `[[tools]]` and `[[decoders]]`. Trust prompts. `mlog plugins test`. `mlog-plugin-authoring` skill. Example plugin. | Claude Code writes a working plugin from a short description, and teammates get it with `git pull`. A Python plugin meets the speed targets. |
 | **M9 Records and tables** ★ | | L | CSV and flat XML record scanners. CSV/TSV table view with filters, sorting and a row detail pane. Object table view. | A multi-GB CSV filters by column. Every cell in a 20 GB export appears in one sortable table. **User tests with real data.** |
 | **M10 gzip v2 (optional)** | Deferred | M | Only if v1's disk use or open time hurts. Checkpoint index, random access, parallel search. | A 20 GB `.gz` opens without a full copy. A random line appears in under 50 ms. |
 | **M11 Decision: in-app assistant** | | M–L | If approved: Messages API client, agent loop, Ask panel, "Triage errors" button, cost display and caps, keychain auth. | Agreed at the gate. |
@@ -190,6 +190,21 @@ Notes:
 - **Not done:** JSON Lines structure profiles (with M9's record scanners), `check_results` (M8),
   a live endpoint in the GUI (not needed, D24), `team.toml` defaults, and a per-run cost display
   (only relevant to the M11 in-app assistant).
+
+**2026-12-15, M8 part 1: checks.** `mlog_core::checks` runs built-in checks (XML errors,
+recorded while indexing; duplicate paths; references to objects not in the file) and pack
+`[[checks]]` (parent classes, required attributes, values, ranges, patterns, references that
+must be returned; `packs.md`). A sorted path-hash table kept with the index resolves references
+(D25). Results in `mlog check`, a Checks window (View > Run Checks) and the `run_checks` MCP tool.
+The example pack has five checks, and `mlog-3gpp` has nine from the 3GPP specifications. On the
+generated 2 GiB inventory the counts match independent tallies of every planted problem. On the
+56.6 GiB export: 35 to 45 s (most of it the reference scan at disk speed), under 100 MB of
+memory; the missing references sampled were confirmed absent from the file, and one 3GPP
+containment check fails for every LTE cell because the vendor uses its own parent class, which a
+vendor pack should override by id. The index format went to 2, so indexes are rebuilt once.
+**Left for M8:** the plugin protocol and host API, the Python helper library, `[[tools]]` and
+`[[decoders]]`, trust prompts, `mlog plugins test`, the `mlog-plugin-authoring` skill and an
+example plugin.
 
 ## Risks
 

@@ -2,10 +2,11 @@
 //!
 //! Everything that isn't drawing: file access through positional reads and a block cache, the
 //! sparse record index, change detection, text decoding, gzip, search, marks, highlighters,
-//! settings, the XML object index, packs, and the query layer for Claude with its redaction and
+//! settings, the XML object index, packs, checks, and the query layer for Claude with its redaction and
 //! findings. This crate never depends on a GUI, async or network crate. See
 //! `docs/architecture.md`, section 5.
 
+pub mod checks;
 pub mod decode;
 pub mod document;
 pub mod findings;

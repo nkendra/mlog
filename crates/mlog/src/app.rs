@@ -15,6 +15,7 @@ use mlog_core::highlight::{Highlighters, Rule};
 use mlog_core::pack::Packs;
 use mlog_core::settings::{AppState, Settings};
 
+use crate::checks_ui::{self, ChecksAction};
 use crate::config::Store;
 use crate::findings_ui::{self, FindingsAction};
 use crate::format;
@@ -330,6 +331,29 @@ impl MlogApp {
         }
     }
 
+    /// Runs the checks on the active tab's objects and opens the Checks window.
+    fn run_checks(&mut self) {
+        let notifier = self.notifier.clone();
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let path = tab.path.clone();
+        let Some(objects) = tab.objects.as_mut() else {
+            return;
+        };
+        let Some(index) = objects.index.clone() else {
+            tab.set_message("Index the objects first");
+            return;
+        };
+        let rules = objects
+            .pack
+            .as_ref()
+            .map(|p| p.checks.clone())
+            .unwrap_or_default();
+        objects.checks.start(index, path, rules, notifier);
+        objects.checks.open = true;
+    }
+
     /// Opens Find Objects for the active tab, or says why it can't.
     fn open_find_objects(&mut self) {
         let Some(tab) = self.active_tab() else { return };
@@ -488,6 +512,15 @@ impl MlogApp {
             .clicked()
         {
             self.open_find_objects();
+        }
+        if ui
+            .add_enabled(indexed, egui::Button::new("Run Checks"))
+            .on_hover_text(
+                "Look for XML errors, duplicate paths, broken references and the pack's rules",
+            )
+            .clicked()
+        {
+            self.run_checks();
         }
         if ui
             .add_enabled(can_index, egui::Button::new("Index Objects"))
@@ -1408,6 +1441,15 @@ impl MlogApp {
                 .unwrap_or_default();
             if let Some(offset) = objects_ui::find_window(ctx, &title, objects, &self.notifier) {
                 tab.jump_to_offset(offset);
+            }
+            let snapshot = tab.doc.as_ref().map(|d| d.snapshot());
+            let action = tab.objects.as_mut().and_then(|objects| {
+                checks_ui::window(ctx, &title, &mut objects.checks, snapshot.as_deref())
+            });
+            match action {
+                Some(ChecksAction::Jump(offset)) => tab.jump_to_offset(offset),
+                Some(ChecksAction::Run) => self.run_checks(),
+                None => {}
             }
         }
     }

@@ -278,6 +278,22 @@ round trip.
 A whole-file search runs at disk speed for the export, which is larger than memory; its results
 are kept, so later pages and counts of the same pattern are immediate.
 
+## M8 checks (2026-12-15)
+
+`mlog check` (release build), object index already built, the file in the page cache where it
+fits. Times are for the checks only.
+
+| File | Objects | References | Pack checks | Time | Peak memory |
+|---|---|---|---|---|---|
+| 2 GiB generated inventory | 3.6M | 2.5M | 5 (one two-way) | 6.2 s (path table built: +0.5 s) | 100 MB |
+| 56.6 GiB export | 53.9M | millions | 0 | 45 s, of which the path table 14 s | 77 MB |
+| 56.6 GiB export, table cached | 53.9M | millions | 9 (3GPP) | 35 s, of which references 29 s | under 100 MB |
+
+On the inventory, the first version took 25 s: parsing objects' XML with a regex cost about
+60 µs per object. A byte scanner and one read per batch of nearby objects brought it to 6 s,
+with the same results. The reference scan of the export runs at about 2 GB/s, the disk's speed
+for a file larger than memory.
+
 ## Reproducing
 
 ```sh

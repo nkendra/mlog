@@ -124,18 +124,73 @@ optional in the search too.
 
 A pack with `extends = "base-id"` gets the base pack's `[xml]` rules if it has none of its own,
 and its `[detect]` rules if it has neither `extensions` nor `content`. Its highlighters come
-after the base pack's. Chains work; a cycle or a missing base is reported, and the pack is
-skipped.
+after the base pack's, and so do its checks; a check with the same `id` as one of the base
+pack's replaces it. Chains work; a cycle or a missing base is reported, and the pack is skipped.
 
 ### Highlighters
 
 A pack's highlighters apply to the files it is chosen for, after the user's own highlighters, so
 the user's rules win where both match a line.
 
+### Checks
+
+`[[checks]]` are rules a file's objects must follow. They sit at the top level, not under
+`[xml]`, so changing a check doesn't rebuild the object index. Each check has an `id`, the
+`class` (or list of classes) it applies to, an optional `title` shown with its results, an
+optional `severity` (`info`, `warning`, the default, or `error`), and one test:
+
+```toml
+[[checks]]
+id = "cell-parent"
+title = "Cells must be inside a controller"
+class = "Cell"
+parent = ["Controller"]           # classes an object's parent may have
+severity = "error"
+
+[[checks]]
+id = "cell-required"
+class = "Cell"
+required = ["cellId", "carrierRef"]   # attributes every object must have
+
+[[checks]]
+id = "cell-bandwidth"
+class = "Cell"
+attribute = "bandwidth"
+values = ["20", "40", "60", "100"]    # or range = [0, 60], or pattern = "[A-Z]+[0-9]*"
+
+[[checks]]
+id = "carrier-reserved-by"
+class = "Carrier"
+attribute = "reservedBy"              # a reference...
+refers_back = "carrierRef"            # ...to an object whose carrierRef names this carrier
+```
+
+- **Attributes** are an object's own XML up to its first child object: the XML attributes of
+  its start tag, and elements that hold only text, named by their path below the object with
+  `attributes` containers left out (`timers.keepAlive`). An attribute can repeat; each value is
+  tested.
+- `values`, `range` and `pattern` test `attribute` where the object has it; use `required` to
+  insist on it. `pattern` must match the whole value. `range` is inclusive, and a value that
+  isn't a number fails it.
+- `parent` skips objects at the top, which have no parent.
+- `refers_back` skips references to objects that aren't in the file; the built-in
+  `missing-references` check reports those.
+- A check for a class the file doesn't have is noted, not an error.
+
+mlog also runs three built-in checks on every XML file: `xml-errors` (end tags that don't match
+and elements never closed, found while indexing), `duplicate-paths` (objects that share a path)
+and, when the pack has `[[xml.references]]`, `missing-references` (references whose target isn't
+in the file, also tried without a prefix the file doesn't hold, as above).
+
+Run checks with `mlog check FILE`, with View > Run Checks, or from Claude Code with the
+`run_checks` tool. A 2 GiB file with five checks takes about 6 seconds once its objects are
+indexed; memory stays small.
+
 ## Index files
 
 The object index is saved in mlog's cache folder (on macOS `~/Library/Caches/mlog/objects`),
 under a name made from the file's path and the rules. It is rebuilt when the file's length or
-modification time changes, or when the rules change. It takes 4 to 5% of the file's size. An
+modification time changes, or when the rules change. It takes 4 to 5% of the file's size. The
+first run of checks adds a table of path hashes next to it, 12 bytes per object. An
 index for a file that no longer exists isn't removed yet; delete the folder to reclaim the
 space.

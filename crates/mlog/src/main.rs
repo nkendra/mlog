@@ -6,6 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod checks_ui;
 mod cli;
 mod config;
 mod findings_ui;

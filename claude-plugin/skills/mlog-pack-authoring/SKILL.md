@@ -46,13 +46,22 @@ elements = ["*Ref"]                   # elements whose text is another object's 
 pattern = "DISABLED"
 mode = "fixed"
 background = "#5a2626"
+
+# Rules every object must follow; see "Checks" in docs/packs.md.
+[[checks]]
+id = "cell-parent"
+class = "Cell"
+parent = ["Controller"]               # or required = [...], or attribute = ... with
+severity = "error"                    # values, range, pattern or refers_back
 ```
 
 3. To build on an existing pack, set `extends = "<its id>"` and add only what differs:
    references, highlighters, a `skill` for Claude.
-4. Check it: `mlog packs check <dir> <sample files>` validates the TOML and regexes and says
-   which samples it detects. Then `mlog objects <file> --pack <dir> --find '<Class>=*'` shows
-   the paths it produces, and `--at <offset>` the path at a byte offset.
+4. Check it: `mlog packs check <dir> <sample files>` validates the TOML, regexes and checks,
+   and says which samples it detects. Then `mlog objects <file> --pack <dir> --find '<Class>=*'`
+   shows the paths it produces, `--at <offset>` the path at a byte offset, and
+   `mlog check <file> --pack <dir>` runs the checks with examples. Plant a few problems in a
+   fictional sample and confirm each check finds exactly those.
 5. Add the folder in mlog (Settings > Packs > Add folder…) or to `MLOG_PACK_PATH`.
 
 ## Tips

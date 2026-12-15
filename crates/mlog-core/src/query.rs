@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::checks;
 use crate::decode;
 use crate::document::{Document, DocumentOptions, Snapshot};
 use crate::findings::{self, Finding, Kind, Severity};
@@ -75,6 +76,8 @@ struct OpenFile {
     xml_like: bool,
     objects: Mutex<Option<Arc<ObjectIndex>>>,
     class_counts: Mutex<Option<Arc<Vec<u64>>>>,
+    /// The last checks run.
+    checks: Mutex<Option<Arc<checks::Report>>>,
     /// Recent complete searches, newest last.
     searches: Mutex<Vec<(Query, MatchSet)>>,
 }
@@ -192,6 +195,37 @@ pub struct Template {
     pub first_line: u64,
     pub last_line: u64,
     pub example: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChecksAnswer {
+    pub objects: u64,
+    pub references: u64,
+    pub seconds: f64,
+    /// True if these are the results of an earlier run (pass `rerun` to run again).
+    pub earlier_run: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// Checks with problems first, then those that passed.
+    pub failed: Vec<CheckSummary>,
+    pub passed: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckSummary {
+    pub id: String,
+    pub title: String,
+    pub severity: Severity,
+    pub count: u64,
+    pub examples: Vec<CheckExample>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckExample {
+    pub line: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+    pub problem: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -357,6 +391,7 @@ impl Workspace {
             xml_like: looks_like_xml(&sample),
             objects: Mutex::default(),
             class_counts: Mutex::default(),
+            checks: Mutex::default(),
             searches: Mutex::default(),
         })
     }
@@ -922,7 +957,7 @@ impl Workspace {
             buf.truncate(n);
             let text = decode::decode_line(decode::trim_partial_utf8(&buf), snapshot.encoding());
             let mut seen_here: Vec<String> = Vec::new();
-            for (name, value) in leaf_values(&text) {
+            for (name, value) in object_attributes(&text) {
                 let s = stats.entry(name.clone()).or_default();
                 if !seen_here.contains(&name) {
                     s.present += 1;
@@ -966,6 +1001,79 @@ impl Workspace {
             more_attributes: n - shown_varying.len() - shown_constant.len(),
             varying: shown_varying,
             constant: shown_constant,
+        })
+    }
+
+    /// Runs the checks (built in, and the pack's), or returns the last results. `examples`
+    /// per failed check, up to 50.
+    pub fn run_checks(&self, path: &str, examples: usize, rerun: bool) -> Result<ChecksAnswer> {
+        let f = self.file(path)?;
+        let index = self.objects(&f)?;
+        let earlier = if rerun {
+            None
+        } else {
+            f.checks.lock().unwrap().clone()
+        };
+        let earlier_run = earlier.is_some();
+        let report = match earlier {
+            Some(r) => r,
+            None => {
+                let rules = f.pack.as_ref().map_or(&[][..], |p| p.checks.as_slice());
+                let report = checks::run(
+                    &index,
+                    &f.path,
+                    rules,
+                    &checks::Options { examples: 50 },
+                    &checks::Progress::default(),
+                    &AtomicBool::new(false),
+                )
+                .map_err(|e| format!("Can't run the checks: {e}"))?;
+                let report = Arc::new(report);
+                *f.checks.lock().unwrap() = Some(report.clone());
+                report
+            }
+        };
+        let snapshot = f.doc.snapshot();
+        let examples = examples.clamp(1, 50);
+        let mut bytes = 0;
+        let mut failed = Vec::new();
+        let mut passed = Vec::new();
+        for r in &report.results {
+            if r.count == 0 {
+                passed.push(r.id.clone());
+                continue;
+            }
+            let mut shown = Vec::new();
+            for v in r.examples.iter().take(examples) {
+                let example = CheckExample {
+                    line: self.line_of(&snapshot, v.offset),
+                    object: v.path.as_deref().map(|p| self.redact(p)),
+                    problem: self.redact(&cut(&v.message, self.options.limits.max_line)),
+                };
+                bytes +=
+                    example.problem.len() + example.object.as_ref().map_or(0, String::len) + 40;
+                if bytes > self.options.limits.max_bytes {
+                    break;
+                }
+                shown.push(example);
+            }
+            bytes += r.title.len() + 60;
+            failed.push(CheckSummary {
+                id: r.id.clone(),
+                title: r.title.clone(),
+                severity: r.severity,
+                count: r.count,
+                examples: shown,
+            });
+        }
+        Ok(ChecksAnswer {
+            objects: report.objects,
+            references: report.references,
+            seconds: report.seconds,
+            earlier_run,
+            notes: report.notes.clone(),
+            failed,
+            passed,
         })
     }
 
@@ -1064,50 +1172,118 @@ pub fn template(line: &str) -> String {
     runs.replace_all(&out, "<n>").into_owned()
 }
 
+/// An object's attributes, from its own XML (up to its first child object): the XML attributes
+/// of its start tag (namespace declarations left out), then its leaf elements as in
+/// [`leaf_values`].
+pub fn object_attributes(xml: &str) -> Vec<(String, String)> {
+    static ATTR: OnceLock<Regex> = OnceLock::new();
+    let attr = ATTR.get_or_init(|| {
+        Regex::new(r#"([A-Za-z_][\w.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap()
+    });
+    let mut out = Vec::new();
+    if let Some(start) = xml.find('<')
+        && let Some(len) = xml[start..].find('>')
+    {
+        let tag = &xml[start + 1..start + len];
+        let attrs = tag.find(char::is_whitespace).map_or("", |i| &tag[i..]);
+        for caps in attr.captures_iter(attrs) {
+            let name = &caps[1];
+            if name == "xmlns" || name.starts_with("xmlns:") {
+                continue;
+            }
+            let name = name.rsplit(':').next().unwrap_or(name);
+            let value = caps.get(2).or(caps.get(3)).map_or("", |m| m.as_str());
+            out.push((name.to_string(), unescape_text(value)));
+        }
+    }
+    out.extend(leaf_values(xml));
+    out
+}
+
 /// `(name, text)` for every element in `xml` that holds only text, named by its path below the
 /// first element (namespace prefixes dropped, `attributes` containers left out, joined by `.`).
 pub fn leaf_values(xml: &str) -> Vec<(String, String)> {
-    static TAG: OnceLock<Regex> = OnceLock::new();
-    let tag = TAG.get_or_init(|| {
-        Regex::new(r"<(/?)(?:[A-Za-z_][\w.-]*:)?([A-Za-z_][\w.-]*)(?:\s[^<>]*?)?(/?)>").unwrap()
-    });
+    let b = xml.as_bytes();
     let mut out = Vec::new();
     let mut stack: Vec<&str> = Vec::new();
-    let mut open_text: Option<(usize, usize)> = None; // where the text after the last start tag begins
-    for caps in tag.captures_iter(xml) {
-        let whole = caps.get(0).unwrap();
-        let name = caps.get(2).unwrap().as_str();
-        let closing = !caps[1].is_empty();
-        let self_closing = !caps[3].is_empty();
-        if closing {
+    // Where the text after the last start tag begins, and the depth of that element.
+    let mut open_text: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while let Some(p) = memchr::memchr(b'<', &b[i..]) {
+        let lt = i + p;
+        if b[lt + 1..].starts_with(b"!--") {
+            match memchr::memmem::find(&b[lt..], b"-->") {
+                Some(e) => i = lt + e + 3,
+                None => break,
+            }
+            continue;
+        }
+        let Some(gt) = memchr::memchr(b'>', &b[lt..]).map(|e| lt + e) else {
+            break;
+        };
+        i = gt + 1;
+        let inner = &xml[lt + 1..gt];
+        if inner.starts_with(['!', '?']) {
+            continue;
+        }
+        if let Some(name) = inner.strip_prefix('/') {
+            let name = local_name(name.trim_end());
             if let Some((start, depth)) = open_text.take()
                 && depth == stack.len()
                 && stack.last() == Some(&name)
             {
-                let path: Vec<&str> = stack[1..]
-                    .iter()
-                    .copied()
-                    .filter(|n| *n != "attributes")
-                    .collect();
+                let mut path = String::new();
+                for n in stack[1..].iter().filter(|n| **n != "attributes") {
+                    if !path.is_empty() {
+                        path.push('.');
+                    }
+                    path.push_str(n);
+                }
                 if !path.is_empty() {
-                    let text = &xml[start..whole.start()];
-                    out.push((path.join("."), unescape_text(text)));
+                    out.push((path, unescape_text(&xml[start..lt])));
                 }
             }
             if let Some(pos) = stack.iter().rposition(|n| *n == name) {
                 stack.truncate(pos);
             }
-        } else if !self_closing {
-            stack.push(name);
-            open_text = Some((whole.end(), stack.len()));
         } else {
-            open_text = None;
+            let self_closing = inner.ends_with('/');
+            let end = inner
+                .find(|c: char| c.is_whitespace() || c == '/')
+                .unwrap_or(inner.len());
+            let name = local_name(&inner[..end]);
+            if name.is_empty() || self_closing {
+                open_text = None;
+            } else {
+                stack.push(name);
+                open_text = Some((gt + 1, stack.len()));
+            }
         }
     }
     out
 }
 
+/// `text`, cut to at most `max` bytes at a character boundary.
+fn cut(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+/// A tag name without its namespace prefix.
+fn local_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
 fn unescape_text(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
     String::from_utf8_lossy(&objects::unescape(text.as_bytes())).into_owned()
 }
 

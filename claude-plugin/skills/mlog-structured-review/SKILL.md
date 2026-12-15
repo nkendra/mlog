@@ -15,17 +15,23 @@ objects, so work from profiles and counts, not by reading objects one at a time.
    what the classes mean and which settings must agree. Use it.
 2. **`object_classes`**: how many objects of each class. The first object tool builds the
    object index (about 1 GB/s; cached afterwards).
-3. **`profile_class`** for the classes the user cares about. It samples objects (up to 2,000,
+3. **`run_checks`**: XML errors, objects that share a path, references to objects not in the
+   file, and the pack's own rules (parents, required attributes, values, ranges, references
+   that must be returned), with counts and examples. Start from these: they cover every
+   object, not a sample. A check that fails for nearly every object of a class usually means
+   the file's model differs from the pack's (for example a vendor's own parent class), not
+   thousands of errors; say so.
+4. **`profile_class`** for the classes the user cares about. It samples objects (up to 2,000,
    spread over the file) and reports, per attribute, how many objects have it, how many
    distinct values there are, the commonest values and numeric ranges. `varying` lists the
    attributes that differ; `constant` lists the rest with their one value.
-4. Look for outliers: a value used by a handful of objects when nearly all use another, an
+5. Look for outliers: a value used by a handful of objects when nearly all use another, an
    attribute some objects lack, numbers outside the usual range. A sample can miss rare
    values; confirm with **`search`** (for example `<power>99</power>`, mode `fixed`) to get the
    exact count and the lines.
-5. For each suspect line, **`get_object`** on the object it belongs to (search results give
+6. For each suspect line, **`get_object`** on the object it belongs to (search results give
    lines; `find_objects` and `object_children` give paths). Compare it with a typical peer.
-6. References: **`object_references`** lists lines that refer to an object. A reference that
+7. References: **`object_references`** lists lines that refer to an object. A reference that
    points nowhere is a common error: `get_object` on the referenced path says if it exists.
 
 ## Reporting

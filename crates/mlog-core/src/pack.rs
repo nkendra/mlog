@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::findings::Severity;
 use crate::highlight::Rule;
 
 /// The pack schema this mlog reads.
@@ -41,6 +42,10 @@ pub struct Pack {
     pub xml: Option<XmlRules>,
     #[serde(default)]
     pub highlighters: Vec<Rule>,
+    /// Rules objects must follow (M8). Kept outside `[xml]` so that changing a check doesn't
+    /// rebuild the object index.
+    #[serde(default)]
+    pub checks: Vec<CheckRule>,
     /// The folder the pack was read from.
     #[serde(skip)]
     pub dir: PathBuf,
@@ -202,6 +207,99 @@ pub struct ReferenceRule {
     pub elements: Vec<String>,
 }
 
+/// A rule objects of some classes must follow. Each check is one kind: `parent`, `required`,
+/// or `attribute` with one of `values`, `range`, `pattern` or `refers_back`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CheckRule {
+    /// Names the check in results; a pack that extends another replaces a check by its id.
+    pub id: String,
+    /// What a violation means, shown with the results.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Defaults to warning.
+    #[serde(default)]
+    pub severity: Option<Severity>,
+    /// The classes it applies to.
+    #[serde(deserialize_with = "one_or_many")]
+    pub class: Vec<String>,
+    /// The classes an object's parent may have. Objects at the top aren't checked.
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub parent: Vec<String>,
+    /// Attributes every object must have.
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub required: Vec<String>,
+    /// The attribute the next keys are about. An object without it passes.
+    #[serde(default)]
+    pub attribute: Option<String>,
+    /// The values it may have.
+    #[serde(default)]
+    pub values: Vec<String>,
+    /// The numbers it may be, inclusive.
+    #[serde(default)]
+    pub range: Option<[f64; 2]>,
+    /// A regex the whole value must match.
+    #[serde(default)]
+    pub pattern: Option<String>,
+    /// The attribute is a reference, and the object it names must refer back to this object
+    /// in its attribute of this name.
+    #[serde(default)]
+    pub refers_back: Option<String>,
+}
+
+impl CheckRule {
+    fn problem(&self) -> Option<String> {
+        if self.id.trim().is_empty() {
+            return Some("`id` is empty".into());
+        }
+        if self.class.is_empty() {
+            return Some("`class` is empty".into());
+        }
+        let kinds = [
+            !self.parent.is_empty(),
+            !self.required.is_empty(),
+            self.attribute.is_some(),
+        ];
+        if kinds.iter().filter(|k| **k).count() != 1 {
+            return Some("set one of `parent`, `required` or `attribute`".into());
+        }
+        if self.attribute.is_some() {
+            let tests = [
+                !self.values.is_empty(),
+                self.range.is_some(),
+                self.pattern.is_some(),
+                self.refers_back.is_some(),
+            ];
+            if tests.iter().filter(|t| **t).count() != 1 {
+                return Some(
+                    "with `attribute`, set one of `values`, `range`, `pattern` or `refers_back`"
+                        .into(),
+                );
+            }
+        } else if !self.values.is_empty()
+            || self.range.is_some()
+            || self.pattern.is_some()
+            || self.refers_back.is_some()
+        {
+            return Some("`values`, `range`, `pattern` and `refers_back` need `attribute`".into());
+        }
+        if let Some([min, max]) = self.range
+            && !matches!(
+                min.partial_cmp(&max),
+                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+            )
+        {
+            return Some("`range` is [min, max] with min no more than max".into());
+        }
+        if let Some(pattern) = &self.pattern
+            && let Err(e) = regex::Regex::new(pattern)
+        {
+            return Some(format!("`pattern` isn't a valid regex: {e}"));
+        }
+        None
+    }
+}
+
 fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -257,6 +355,17 @@ impl Pack {
         for (i, rule) in self.highlighters.iter().enumerate() {
             if let Some(problem) = rule.problem() {
                 return Err(format!("highlighters[{i}]: {problem}"));
+            }
+        }
+        for (i, check) in self.checks.iter().enumerate() {
+            if let Some(problem) = check.problem() {
+                return Err(format!("checks[{i}] ({:?}): {problem}", check.id));
+            }
+            if self.checks[..i].iter().any(|c| c.id == check.id) {
+                return Err(format!(
+                    "checks[{i}]: another check has the id {:?}",
+                    check.id
+                ));
             }
         }
         Ok(())
@@ -416,6 +525,15 @@ fn inherit(pack: &mut Pack, parent: &Pack) {
     let mut highlighters = parent.highlighters.clone();
     highlighters.append(&mut pack.highlighters);
     pack.highlighters = highlighters;
+    // The parent's checks first; one of the pack's own replaces the parent's with its id.
+    let mut checks = parent.checks.clone();
+    for check in std::mem::take(&mut pack.checks) {
+        match checks.iter_mut().find(|c| c.id == check.id) {
+            Some(slot) => *slot = check,
+            None => checks.push(check),
+        }
+    }
+    pack.checks = checks;
 }
 
 fn find_pack_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -573,5 +691,84 @@ foreground = "#ff0000"
         assert!(name_matches("a*b*c", "aXbYc"));
         assert!(!name_matches("ab*ba", "aba"));
         assert!(name_matches("*", ""));
+    }
+
+    #[test]
+    fn checks_are_validated_and_inherited() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = format!(
+            "{INVENTORY}{}",
+            r##"
+[[checks]]
+id = "cell-parent"
+class = "Cell"
+parent = "Controller"
+
+[[checks]]
+id = "bandwidth"
+class = ["Cell"]
+attribute = "bandwidth"
+values = ["20", "40"]
+"##
+        );
+        write_pack(&dir.path().join("base"), &base);
+        write_pack(
+            &dir.path().join("site"),
+            r##"
+id = "site-inventory"
+schema_version = 1
+extends = "example-inventory"
+
+[[checks]]
+id = "bandwidth"
+class = "Cell"
+attribute = "bandwidth"
+range = [10, 100]
+severity = "error"
+
+[[checks]]
+id = "power"
+class = "Carrier"
+attribute = "txPower"
+pattern = "[0-9]+"
+"##,
+        );
+        let packs = Packs::discover(&[dir.path().to_path_buf()]);
+        assert!(packs.problems.is_empty(), "{:?}", packs.problems);
+        let site = packs
+            .packs
+            .iter()
+            .find(|p| p.id == "site-inventory")
+            .unwrap();
+        let ids: Vec<&str> = site.checks.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["cell-parent", "bandwidth", "power"]);
+        assert_eq!(site.checks[1].range, Some([10.0, 100.0]));
+        assert_eq!(site.checks[1].severity, Some(Severity::Error));
+
+        // Broken checks are reported with their position.
+        for (body, problem) in [
+            (
+                "class = \"Cell\"\nparent = \"A\"\nrequired = [\"b\"]",
+                "set one of",
+            ),
+            ("class = \"Cell\"\nattribute = \"a\"", "with `attribute`"),
+            (
+                "class = \"Cell\"\nattribute = \"a\"\nrange = [5, 1]",
+                "min no more",
+            ),
+            (
+                "class = \"Cell\"\nattribute = \"a\"\npattern = \"(\"",
+                "valid regex",
+            ),
+            ("class = \"Cell\"\nvalues = [\"a\"]", "set one of"),
+        ] {
+            let bad = dir.path().join("bad");
+            write_pack(
+                &bad,
+                &format!("id = \"bad\"\nschema_version = 1\n[[checks]]\nid = \"x\"\n{body}\n"),
+            );
+            let err = Pack::load(&bad).unwrap_err();
+            assert!(err.contains("checks[0]") && err.contains(problem), "{err}");
+        }
     }
 }

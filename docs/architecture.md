@@ -180,8 +180,10 @@ Dependencies point one way: `mlog` → `mlog-ai` → `mlog-core`. Nothing depend
 
 - **Indexing.** One pass with a small tag scanner written for the job (D22). It reads start and
   end tags and the attributes of start tags, and skips comments, CDATA, processing instructions
-  and DOCTYPE. It keeps the text of an element only when a class override needs it. It assumes
-  well-formed XML. It runs after line indexing, on its own thread, reading 4 MiB at a time;
+  and DOCTYPE. It keeps the text of an element only when a class override needs it. It checks
+  that each end tag matches the open element, recording the first 100 problems and a count in
+  `.meta`; after a mismatch it closes the elements left open inside, or ignores an end tag that
+  matches nothing. It runs after line indexing, on its own thread, reading 4 MiB at a time;
   both passes are disk-bound on a file larger than memory, so running them one after the other
   is no slower than together. Memory stays small (16 MB peak for 54M objects): records are
   buffered 64K at a time, and the end offset of an object already written is patched in place.
@@ -213,8 +215,7 @@ Dependencies point one way: `mlog` → `mlog-ai` → `mlog-core`. Nothing depend
     it).
 - **Breadcrumb, references, Find Objects** are in the GUI (section 6).
 - **Not yet:** class and attribute queries beyond path patterns, an object tree with counts per
-  class, a detail pane, a whole-file check of references, and removing indexes for files that
-  are gone.
+  class, a detail pane, and removing indexes for files that are gone.
 - **Columns.** Attribute extraction for tables and plugins runs in parallel, and the extracted
   columns are cached (M9).
 
@@ -242,10 +243,17 @@ Dependencies point one way: `mlog` → `mlog-ai` → `mlog-core`. Nothing depend
     than it was, since it probably holds other content.
   - The encoding can be changed on an open file without a new index: line ends are found the
     same way in UTF-8 and Latin-1, so only decoding changes.
-- **`checks`:**
-  - built in: references to missing objects, duplicate paths, XML errors;
-  - declared in packs: allowed parent classes, values and ranges, required attributes,
-    two-way reference consistency.
+- **`checks` (M8):**
+  - built in: XML errors (recorded by the index build), duplicate paths, references to objects
+    not in the file;
+  - declared in packs (`[[checks]]`, in `packs.md`): allowed parent classes, required
+    attributes, allowed values, ranges, patterns, and references that must be returned;
+  - how: a sorted path-hash table next to the index (D25) finds duplicates and resolves
+    references. One sequential pass over the records checks parents and collects objects with
+    attribute rules; their own XML is read in batches and checked on all cores, nearby objects
+    with one read. A parallel scan of the file (4 MiB parts) finds reference elements. Only the
+    first examples of each check are kept, so memory stays under 100 MB on 54M objects;
+  - results go to `mlog check`, the Checks window and the `run_checks` MCP tool.
 - **`query`:** the bounded tool API shared by the CLI, MCP and the in-app assistant (section 9).
 - **`transform`:** streaming replace and redact into a new file (section 10).
 - **`packs`, `plugins`:** section 8.
@@ -306,6 +314,9 @@ through a `Notifier` callback (`Box<dyn Fn() + Send + Sync>`), which the GUI wir
     and a virtualized list of up to 1M matching paths (with the total count), filled while the
     search runs. Clicking a path goes to the object. Long paths keep their end.
   - *Pack highlighters* apply after the user's own.
+  - *Checks* (View > Run Checks) run in the background with progress and Stop; the window
+    lists each failed check with its count and examples (line, path, problem), and the checks
+    that passed. Clicking an example goes to it.
 
 ## 7. Tables: CSV and TSV (M9)
 
@@ -469,7 +480,8 @@ Lines count from 1. Everything except findings and marks is read-only. Answers a
 | `object_classes`, `find_objects`, `get_object`, `object_children`, `object_references` | XML objects: counts per class, path patterns, one object's XML, children, lines that refer to it. |
 | `profile_class` | For a sample of a class's objects (up to 2,000): per attribute, presence, distinct values, commonest values, numeric range. Varying attributes first; constant ones as name and value. |
 | `add_finding`, `add_mark`, `list_findings` | Annotation only: the findings store, which the GUI shows. |
-| Later | `structure_profile` for JSON Lines, `check_results` (M8), plugin tools. |
+| `run_checks` | XML: the built-in and pack checks, counts per check with examples; the results are kept for later calls. |
+| Later | `structure_profile` for JSON Lines, plugin tools. |
 
 ### 9.3 Path A: MCP for Claude Code (M7)
 
@@ -594,10 +606,11 @@ possible without a rewrite:
 | D18 | macOS first; Linux and Windows kept possible. | The user's platform; portability rules avoid a rewrite. |
 | D19 | Our own chunked search engine on `regex::bytes`, not `grep-searcher`. | It matched `rg` counts, ran faster than `rg` on cached files (parallel parts) and at disk speed otherwise, and fits checkpoint-aligned parts, inverted ranges and early stops directly. |
 | D20 | Search results as compact `LineSet`s (array or bitmap per 65,536 lines). | A search can match most of a billion lines; a `Vec<u64>` would need gigabytes. |
-| D21 | The object index on disk in the cache folder, 24 bytes per object plus ids, read through a block cache; no path hash table. | A real export has 54M objects: 2.2 GiB, too much for memory. Pattern search with subtree skipping answers exact lookups in about 60 ms, so a hash table isn't needed. The index is derived data, so the cache folder suits it, unlike the gzip copy (D13). |
+| D21 | The object index on disk in the cache folder, 24 bytes per object plus ids, read through a block cache; no path hash table in the index itself. | A real export has 54M objects: 2.2 GiB, too much for memory. Pattern search with subtree skipping answers single exact lookups in about 60 ms; checks, which need millions, build a hash table (D25). The index is derived data, so the cache folder suits it, unlike the gzip copy (D13). |
 | D22 | Our own XML tag scanner for the object index, not `quick-xml`. | It only needs tags, attributes and an occasional text, and reads 1.1 GiB/s with 16 MB of memory. Object boundaries need byte offsets, which a tag scanner gives directly. |
-| D24 | Findings reach the GUI through an append-only store the GUI polls, not a live endpoint. | `mlog mcp` runs in Claude Code's process tree, separate from the GUI. A shared file works whether or not the GUI is running, and polling one `stat` a second costs nothing. |
 | D23 | Find Objects in its own window listing paths, not in the filtered view. | The filtered view lists lines; object results are best read as paths. Find References does fill the filtered view, as a text search. |
+| D24 | Findings reach the GUI through an append-only store the GUI polls, not a live endpoint. | `mlog mcp` runs in Claude Code's process tree, separate from the GUI. A shared file works whether or not the GUI is running, and polling one `stat` a second costs nothing. |
+| D25 | Checks resolve references with a sorted table of path hashes kept next to the object index (12 bytes per object, a 2^16-entry fan-out header), built on the first run. | A whole-file reference check looks up millions of paths; at 60 ms each (D21) that would take days. The table is built in one pass and a sort in 256 parts on disk, so memory stays small, and a lookup is one small read. |
 
 ## 14. Dependencies
 

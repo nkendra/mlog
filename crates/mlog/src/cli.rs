@@ -18,6 +18,7 @@ use mlog_core::search;
 use mlog_core::source::Source;
 
 use crate::config::Store;
+use crate::format;
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -85,6 +86,17 @@ pub enum Command {
         #[arg(long)]
         rebuild: bool,
     },
+    /// Check an XML file's objects: XML errors, duplicate paths, references to missing
+    /// objects, and the pack's [[checks]].
+    Check {
+        file: PathBuf,
+        /// Use this pack folder's rules instead of the pack mlog would pick.
+        #[arg(long)]
+        pack: Option<PathBuf>,
+        /// Examples to print for each check.
+        #[arg(long, default_value_t = 5)]
+        examples: usize,
+    },
     /// Packs: list the ones mlog finds, or check one.
     Packs {
         #[command(subcommand)]
@@ -145,6 +157,11 @@ pub fn run(command: Command) -> ExitCode {
             rebuild,
         } => objects_cmd(&file, pack, find, anchored, ignore_case, at, max, rebuild),
         Command::Packs { command } => packs_cmd(command),
+        Command::Check {
+            file,
+            pack,
+            examples,
+        } => check_cmd(&file, pack, examples),
         Command::Mcp => mcp(),
         Command::Setup {
             target: SetupTarget::Claude { apply, scope },
@@ -480,10 +497,26 @@ fn gunzip(gz: &Path, out: Option<PathBuf>, force: bool) -> io::Result<()> {
 
 /// The XML rules for a file: from `--pack`, or the pack that detects it, or generic rules.
 fn rules_for(path: &Path, pack_dir: Option<PathBuf>) -> io::Result<(Rules, String)> {
+    let pack = pack_for(path, pack_dir)?;
+    Ok(rules_of(pack.as_ref()))
+}
+
+fn rules_of(pack: Option<&Pack>) -> (Rules, String) {
+    match pack {
+        Some(p) if p.xml.is_some() => {
+            let title = format!("pack {}", p.id);
+            (Rules::new(p.xml.as_ref().unwrap()), title)
+        }
+        _ => (Rules::new(&XmlRules::default()), "generic rules".into()),
+    }
+}
+
+/// The pack for `path`: the one in `pack_dir`, or the one mlog would pick.
+fn pack_for(path: &Path, pack_dir: Option<PathBuf>) -> io::Result<Option<Pack>> {
     let store = Store::default_location();
     let settings = store.load_settings().0;
     let packs = store.discover_packs(&settings);
-    let pack = match pack_dir {
+    Ok(match pack_dir {
         Some(dir) => {
             let chosen = Pack::load(&dir).map_err(io::Error::other)?;
             Some(packs.resolve_with(chosen).map_err(io::Error::other)?)
@@ -493,13 +526,6 @@ fn rules_for(path: &Path, pack_dir: Option<PathBuf>) -> io::Result<(Rules, Strin
             let n = Source::open(path)?.read_uncached(0, &mut sample)?;
             packs.for_file(path, &sample[..n]).cloned()
         }
-    };
-    Ok(match pack {
-        Some(p) if p.xml.is_some() => {
-            let title = format!("pack {}", p.id);
-            (Rules::new(p.xml.as_ref().unwrap()), title)
-        }
-        _ => (Rules::new(&XmlRules::default()), "generic rules".into()),
     })
 }
 
@@ -526,37 +552,8 @@ fn objects_cmd(
             let _ = std::fs::remove_file(PathBuf::from(p));
         }
     }
-    let progress = std::sync::Arc::new(objects::Progress::default());
-    let cancel = AtomicBool::new(false);
     let started = Instant::now();
-    let total = std::fs::metadata(path)?.len();
-    let show = io::stderr().is_terminal();
-    let index = std::thread::scope(|scope| {
-        let p = progress.clone();
-        let done = std::sync::Arc::new(AtomicBool::new(false));
-        let d = done.clone();
-        if show {
-            scope.spawn(move || {
-                while !d.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(500));
-                    let bytes = p.bytes.load(Ordering::Relaxed);
-                    if bytes > 0 {
-                        eprint!(
-                            "\rindexing objects: {:5.1}%  {} objects ",
-                            bytes as f64 * 100.0 / total.max(1) as f64,
-                            p.objects.load(Ordering::Relaxed)
-                        );
-                    }
-                }
-            });
-        }
-        let r = objects::open_or_build(&cache, path, &rules, &progress, &cancel);
-        done.store(true, Ordering::Relaxed);
-        r
-    })?;
-    if show {
-        eprint!("\r{:60}\r", "");
-    }
+    let index = open_index(path, &rules, &cache)?;
     let elapsed = started.elapsed().as_secs_f64();
     let mut out = io::stdout().lock();
     writeln!(out, "rules:      {rules_name}")?;
@@ -581,6 +578,111 @@ fn objects_cmd(
     }
     if let Some(pattern) = find {
         find_objects(&mut out, &index, &pattern, anchored, ignore_case, max)?;
+    }
+    Ok(())
+}
+
+/// Opens the object index from the cache or builds it, showing progress on a terminal.
+fn open_index(path: &Path, rules: &Rules, cache: &Path) -> io::Result<ObjectIndex> {
+    let progress = std::sync::Arc::new(objects::Progress::default());
+    let cancel = AtomicBool::new(false);
+    let total = std::fs::metadata(path)?.len();
+    let show = io::stderr().is_terminal();
+    let index = std::thread::scope(|scope| {
+        let p = progress.clone();
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let d = done.clone();
+        if show {
+            scope.spawn(move || {
+                while !d.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let bytes = p.bytes.load(Ordering::Relaxed);
+                    if bytes > 0 {
+                        eprint!(
+                            "\rindexing objects: {:5.1}%  {} objects ",
+                            bytes as f64 * 100.0 / total.max(1) as f64,
+                            p.objects.load(Ordering::Relaxed)
+                        );
+                    }
+                }
+            });
+        }
+        let r = objects::open_or_build(cache, path, rules, &progress, &cancel);
+        done.store(true, Ordering::Relaxed);
+        r
+    })?;
+    if show {
+        eprint!("\r{:60}\r", "");
+    }
+    Ok(index)
+}
+
+/// `mlog check`: runs the checks and prints a summary with examples.
+fn check_cmd(path: &Path, pack_dir: Option<PathBuf>, examples: usize) -> io::Result<()> {
+    open_plain(path)?;
+    let pack = pack_for(path, pack_dir)?;
+    let (rules, rules_name) = rules_of(pack.as_ref());
+    let cache = Store::default_location().objects_cache();
+    let index = open_index(path, &rules, &cache)?;
+    let checks = pack.as_ref().map_or(&[][..], |p| p.checks.as_slice());
+    let progress = std::sync::Arc::new(mlog_core::checks::Progress::default());
+    let cancel = AtomicBool::new(false);
+    let show = io::stderr().is_terminal();
+    let options = mlog_core::checks::Options {
+        examples: examples.max(1),
+    };
+    let report = std::thread::scope(|scope| {
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        if show {
+            let (p, d) = (progress.clone(), done.clone());
+            scope.spawn(move || {
+                while !d.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(500));
+                    eprint!("\r{:40}", p.describe());
+                }
+            });
+        }
+        let r = mlog_core::checks::run(&index, path, checks, &options, &progress, &cancel);
+        done.store(true, Ordering::Relaxed);
+        r
+    })?;
+    if show {
+        eprint!("\r{:40}\r", "");
+    }
+    let mut out = io::stdout().lock();
+    writeln!(out, "rules:       {rules_name}, {} checks", checks.len())?;
+    writeln!(
+        out,
+        "checked:     {} objects, {} references, in {:.1} s",
+        format::count(report.objects),
+        format::count(report.references),
+        report.seconds
+    )?;
+    let phases: Vec<String> = report
+        .timings
+        .iter()
+        .map(|(name, s)| format!("{name} {s:.1} s"))
+        .collect();
+    writeln!(out, "phases:      {}", phases.join(", "))?;
+    for note in &report.notes {
+        writeln!(out, "note:        {note}")?;
+    }
+    for r in &report.results {
+        let severity = format!("{:?}", r.severity).to_lowercase();
+        writeln!(
+            out,
+            "\n{severity:<8} {:<24} {:>10}  {}",
+            r.id,
+            format::count(r.count),
+            r.title
+        )?;
+        for v in r.examples.iter().take(examples) {
+            let at = v
+                .path
+                .as_deref()
+                .map_or(format!("@{}", v.offset), |p| p.to_string());
+            writeln!(out, "         {at}\n           {}", v.message)?;
+        }
     }
     Ok(())
 }

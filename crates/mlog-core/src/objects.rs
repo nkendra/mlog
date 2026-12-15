@@ -15,7 +15,9 @@
 //!
 //! **Building** is one pass with a small tag scanner written for the job: it reads start and
 //! end tags, the attributes of start tags, and only the text that names a class. Comments,
-//! CDATA, processing instructions and DOCTYPE are skipped. It assumes well-formed XML.
+//! CDATA, processing instructions and DOCTYPE are skipped. It checks that end tags match start
+//! tags, and records the first problems it finds (`Meta::xml_errors`); after a mismatched end
+//! tag it recovers the way a lenient parser would.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -32,7 +34,9 @@ use crate::platform;
 use crate::source::Source;
 
 /// Version of the on-disk format. A change makes old indexes be rebuilt.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
+/// XML errors kept in `Meta`; more are only counted.
+const MAX_XML_ERRORS: usize = 100;
 const RECORD: usize = 24;
 const NONE: u32 = u32::MAX;
 const MAX_U40: u64 = (1 << 40) - 1;
@@ -126,7 +130,7 @@ impl Rules {
 
     /// `class` without a prefix that a class override strips, if it has one. References often
     /// keep the prefix (`vsDataFoo=1` for the class shown as `Foo`), so matching accepts both.
-    fn without_stripped_prefix<'a>(&self, class: &'a str) -> Option<&'a str> {
+    pub(crate) fn without_stripped_prefix<'a>(&self, class: &'a str) -> Option<&'a str> {
         self.overrides.iter().find_map(|o| {
             let rest = class.strip_prefix(o.strip_prefix.as_deref()?)?;
             (!rest.is_empty()).then_some(rest)
@@ -135,7 +139,7 @@ impl Rules {
 
     /// If the format is `{class}<literal>{id}`, the literal, so a component can be matched as
     /// class and id separately.
-    fn class_id_split(&self) -> Option<&str> {
+    pub(crate) fn class_id_split(&self) -> Option<&str> {
         let f = &self.xml.path.format;
         let rest = f.strip_prefix("{class}")?;
         let lit = rest.strip_suffix("{id}")?;
@@ -218,6 +222,19 @@ pub struct Meta {
     pub objects: u64,
     pub classes: Vec<String>,
     pub build_seconds: f64,
+    /// XML errors found while building, how many, and the first of them.
+    #[serde(default)]
+    pub xml_error_count: u64,
+    #[serde(default)]
+    pub xml_errors: Vec<XmlError>,
+}
+
+/// A problem with the XML: an end tag that doesn't match, or an element never closed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct XmlError {
+    /// Where: the `<` of the tag concerned.
+    pub offset: u64,
+    pub message: String,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -327,6 +344,8 @@ pub fn build(
         stack: Vec::with_capacity(64),
         capture: Vec::new(),
         capturing: false,
+        xml_errors: Vec::new(),
+        xml_error_count: 0,
     };
     let result = b.scan(&mut input, progress, cancel);
     let result = result.and_then(|()| b.finish());
@@ -344,6 +363,8 @@ pub fn build(
         objects: u64::from(b.count),
         classes: b.classes.clone(),
         build_seconds: started.elapsed().as_secs_f64(),
+        xml_error_count: b.xml_error_count,
+        xml_errors: std::mem::take(&mut b.xml_errors),
     };
     let text = toml::to_string(&meta).map_err(io::Error::other)?;
     let tmp = with_ext(base, "meta.tmp");
@@ -355,6 +376,10 @@ pub fn build(
 /// One open element.
 #[derive(Clone, Copy)]
 struct Frame {
+    /// Hash of its local name, to match its end tag.
+    name: u64,
+    /// Offset of its start tag.
+    start: u64,
     /// The object this element starts, or NONE.
     obj: u32,
     /// The nearest object at or above this element, or NONE.
@@ -381,6 +406,8 @@ struct Builder<'a> {
     stack: Vec<Frame>,
     capture: Vec<u8>,
     capturing: bool,
+    xml_errors: Vec<XmlError>,
+    xml_error_count: u64,
 }
 
 /// What the scanner found at a `<`.
@@ -458,7 +485,26 @@ impl Builder<'_> {
                 break;
             }
         }
+        // Elements still open at the end: report the outermost.
+        if let Some(outer) = self.stack.first() {
+            let n = self.stack.len();
+            self.xml_error(
+                outer.start,
+                if n == 1 {
+                    "This element is never closed".to_string()
+                } else {
+                    format!("This element and {} inside it are never closed", n - 1)
+                },
+            );
+        }
         Ok(())
+    }
+
+    fn xml_error(&mut self, offset: u64, message: String) {
+        self.xml_error_count += 1;
+        if self.xml_errors.len() < MAX_XML_ERRORS {
+            self.xml_errors.push(XmlError { offset, message });
+        }
     }
 
     /// Handles the markup starting at `data[lt] == b'<'`.
@@ -473,7 +519,8 @@ impl Builder<'_> {
                     return Ok(Tag::Incomplete);
                 };
                 let next = lt + 2 + gt + 1;
-                self.end_element(base + next as u64)?;
+                let name = trim(&rest[2..2 + gt]);
+                self.end_element(local(name), base + lt as u64, base + next as u64)?;
                 Ok(Tag::End(next))
             }
             b'?' => Ok(find(rest, b"?>").map_or(Tag::Incomplete, |e| Tag::Skip(lt + e + 2))),
@@ -537,6 +584,8 @@ impl Builder<'_> {
     ) -> io::Result<()> {
         let parent = self.stack.last().copied();
         let mut frame = Frame {
+            name: fnv(name),
+            start,
             obj: NONE,
             owner: parent.map_or(NONE, |p| p.owner),
             owner_depth: parent.map_or(0, |p| p.owner_depth),
@@ -613,9 +662,40 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn end_element(&mut self, end: u64) -> io::Result<()> {
+    fn end_element(&mut self, name: &[u8], tag_start: u64, end: u64) -> io::Result<()> {
+        let hash = fnv(name);
+        match self.stack.iter().rposition(|f| f.name == hash) {
+            Some(pos) if pos + 1 == self.stack.len() => {}
+            Some(pos) => {
+                // Elements inside the one this closes were never closed: close them here.
+                let unclosed = self.stack.len() - pos - 1;
+                self.xml_error(
+                    tag_start,
+                    format!(
+                        "</{}> closes an element with {unclosed} still open inside it",
+                        String::from_utf8_lossy(name)
+                    ),
+                );
+                for _ in 0..unclosed {
+                    self.close_top(end)?;
+                }
+            }
+            None => {
+                let message = format!(
+                    "</{}> has no matching start tag",
+                    String::from_utf8_lossy(name)
+                );
+                self.xml_error(tag_start, message);
+                return Ok(());
+            }
+        }
+        self.close_top(end)
+    }
+
+    /// Closes the innermost open element, which ends at `end`.
+    fn close_top(&mut self, end: u64) -> io::Result<()> {
         let Some(frame) = self.stack.pop() else {
-            return Ok(()); // stray end tag
+            return Ok(());
         };
         if self.capturing
             && frame.ov_obj != NONE
@@ -868,6 +948,7 @@ pub struct ObjectIndex {
     rec: Source,
     ids: Source,
     rec_path: PathBuf,
+    base: PathBuf,
     pub meta: Meta,
     pub rules: Rules,
     count: u32,
@@ -890,6 +971,7 @@ impl ObjectIndex {
             rec,
             ids: Source::open_with_cache(&with_ext(base, "ids"), CACHE_BYTES / 4)?,
             rec_path,
+            base: base.to_path_buf(),
             count: meta.objects as u32,
             meta,
             rules: rules.clone(),
@@ -898,6 +980,52 @@ impl ObjectIndex {
 
     pub fn len(&self) -> u32 {
         self.count
+    }
+
+    /// The cache path the index's files are named from; other files kept with the index
+    /// (`<base>.<ext>`) are deleted with it.
+    pub fn base(&self) -> &Path {
+        &self.base
+    }
+
+    /// Calls `f` with every object and its id, in document order, until it returns false.
+    /// Reads the records and ids in one sequential pass, without the block cache.
+    pub fn scan(
+        &self,
+        cancel: &AtomicBool,
+        mut f: impl FnMut(&Object, &[u8]) -> bool,
+    ) -> io::Result<()> {
+        let mut records = RecordReader::new(&self.rec_path, self.count)?;
+        let mut ids = BufReader::with_capacity(1 << 20, File::open(with_ext(&self.base, "ids"))?);
+        let mut id = Vec::new();
+        let mut at = 0u64;
+        for i in 0..self.count {
+            if i % 65_536 == 0 && cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+            let o = records.read(i)?;
+            if o.id_off != at {
+                ids.seek_relative(o.id_off as i64 - at as i64)?;
+            }
+            id.resize(o.id_len as usize, 0);
+            ids.read_exact(&mut id)?;
+            at = o.id_off + u64::from(o.id_len);
+            if !f(&o, &id) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Where the object's own content ends: at its first child object, or its end.
+    pub fn own_end(&self, object: &Object) -> io::Result<u64> {
+        if object.index + 1 < self.count {
+            let next = self.get(object.index + 1)?;
+            if next.parent == Some(object.index) {
+                return Ok(next.start);
+            }
+        }
+        Ok(object.end)
     }
 
     pub fn is_empty(&self) -> bool {

@@ -91,6 +91,7 @@ mlog search app.log 'ERROR|WARN'   # matching lines with line numbers (-c count,
 mlog gunzip app.log.gz        # write app.log next to it (via app.log.partial); never overwrites
 mlog objects export.xml --find 'Cell=*'   # index XML objects (cached), find them by path
 mlog objects export.xml --at 123456       # the path of the object at a byte offset
+mlog check export.xml         # XML errors, duplicate paths, broken references, pack checks
 mlog packs list               # pack folders, the packs found, and problems
 mlog packs check DIR [FILE...]   # check a pack, and which files it detects
 ```
@@ -130,6 +131,11 @@ a **pack**: a folder with an `mlog-pack.toml`, usually in its own repo. Add pack
 Settings. Without a pack, an XML file gets an "Index objects" button that uses generic rules.
 See [docs/packs.md](docs/packs.md) for the format, and `testdata/packs/` for an example. The
 index is saved in the cache folder, so a file opens with its objects at once the next time.
+
+**Checks** (View > Run Checks, or `mlog check FILE`) look through every object: XML errors,
+objects that share a path, references to objects that aren't in the file, and the pack's own
+rules, such as which parent a class needs, required attributes, and allowed values or ranges.
+A 2 GiB file takes a few seconds once indexed.
 
 ## Test data
 

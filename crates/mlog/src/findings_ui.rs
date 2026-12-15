@@ -78,12 +78,25 @@ impl FindingsView {
     }
 }
 
-fn severity_color(ui: &Ui, severity: Severity) -> Color32 {
+pub fn severity_color(ui: &Ui, severity: Severity) -> Color32 {
     match severity {
         Severity::Error => ui.visuals().error_fg_color,
         Severity::Warning => ui.visuals().warn_fg_color,
         Severity::Info => ui.visuals().hyperlink_color,
     }
+}
+
+/// A dot in the severity's colour (green for `None`: passed). Painted, because the built-in
+/// fonts have no bullet glyph.
+pub fn severity_dot(ui: &mut Ui, severity: Option<Severity>) {
+    let size = ui.text_style_height(&egui::TextStyle::Body);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size * 0.8, size), egui::Sense::hover());
+    let color = match severity {
+        Some(s) => severity_color(ui, s),
+        None => Color32::from_rgb(80, 170, 100),
+    };
+    ui.painter()
+        .circle_filled(rect.center(), size * 0.25, color);
 }
 
 /// The panel's contents.
@@ -120,13 +133,7 @@ pub fn panel(ui: &mut Ui, view: &mut FindingsView) -> Option<FindingsAction> {
             // Newest first.
             for f in view.list.iter().rev() {
                 ui.horizontal_wrapped(|ui| {
-                    // A painted dot: the built-in fonts have no bullet glyph.
-                    let size = ui.text_style_height(&egui::TextStyle::Body);
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(size * 0.8, size), egui::Sense::hover());
-                    let color = severity_color(ui, f.severity);
-                    ui.painter()
-                        .circle_filled(rect.center(), size * 0.25, color);
+                    severity_dot(ui, Some(f.severity));
                     ui.label(RichText::new(&f.title).strong());
                 });
                 ui.horizontal_wrapped(|ui| {

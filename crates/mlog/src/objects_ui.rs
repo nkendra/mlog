@@ -34,6 +34,7 @@ pub struct ObjectsState {
     crumbs: Option<Crumbs>,
     reference: Option<RefCheck>,
     pub find: FindObjects,
+    pub checks: crate::checks_ui::ChecksView,
 }
 
 /// The breadcrumb for one line.
@@ -119,6 +120,7 @@ impl ObjectsState {
     /// Starts the build once the lines are indexed (both read the whole file; one at a time
     /// is faster on a disk), and collects the result.
     pub fn update(&mut self, path: &Path, lines_done: bool, notifier: &Notifier) {
+        self.checks.update();
         if let Some(job) = &self.job
             && let Some(result) = job.take()
         {
